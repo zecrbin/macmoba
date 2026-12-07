@@ -53,6 +53,7 @@ pub enum InputEvent {
     Arrow(Arrow),
     Enter,
     Tab,
+    BackTab,
     Escape,
     Backspace,
     Ctrl(char),

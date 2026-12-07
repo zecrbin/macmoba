@@ -1,19 +1,68 @@
 use super::*;
 use anyhow::{Context as _, Result, ensure};
 use engine::{Auth, Command, Event, Target};
+use gpui_component::input::{InputEvent, InputState};
 use mobamac_store::Auth as StoredAuth;
 use std::path::{Path, PathBuf};
 
+use std::time::Instant;
+
+#[derive(Default)]
+struct ShellDirectory {
+    path: Option<String>,
+    last_osc: Option<Instant>,
+}
+
+impl ShellDirectory {
+    fn observe(&mut self, path: String, sampled: Option<Instant>) -> bool {
+        if let Some(start) = sampled {
+            if self.last_osc.is_some_and(|osc| start <= osc) {
+                return false;
+            }
+        } else {
+            self.last_osc = Some(Instant::now());
+        }
+        if self.path.as_ref() == Some(&path) {
+            return false;
+        }
+        self.path = Some(path);
+        true
+    }
+}
+
 pub struct Remote {
+    pub path_input: Entity<InputState>,
+    _path_subscription: Subscription,
+    pub connected: bool,
     pub profile: Profile,
     pub session: engine::Session,
     pub path: String,
     pub entries: Vec<engine::Entry>,
     pub metrics: Option<engine::Metrics>,
     pub follow: bool,
+    pub loading: bool,
+    pub files_error: Option<String>,
+    pub requested_path: String,
+    pub progress: Option<u8>,
+    directory: ShellDirectory,
     pub hidden: bool,
     pub disconnected: bool,
     pub status: String,
+}
+impl Remote {
+    pub fn set_follow(&mut self, enabled: bool) {
+        self.follow = enabled;
+        self.session.send(Command::Follow(enabled));
+        if enabled && let Some(path) = self.directory.path.as_ref() {
+            self.session.send(Command::List(path.clone()));
+        }
+    }
+
+    fn observe_directory(&mut self, path: String, sampled: Option<Instant>) {
+        if self.directory.observe(path.clone(), sampled) && self.follow {
+            self.session.send(Command::List(path));
+        }
+    }
 }
 pub fn join(base: &str, name: &str) -> String {
     format!("{}/{}", base.trim_end_matches('/'), name)
@@ -133,17 +182,39 @@ impl Workspace {
             c,
         );
         let id = pane.entity_id();
+        let path_input = c.new(|c| InputState::new(w, c).default_value("."));
+        let path_subscription = c.subscribe_in(&path_input, w, move |v, field, event, _, c| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let path = field.read(c).value().to_string();
+                if let Some(remote) = v.remote(id).filter(|_| !path.is_empty()) {
+                    let path = if path.starts_with('/') {
+                        path
+                    } else {
+                        join(&remote.path, &path)
+                    };
+                    v.list_path(id, path);
+                }
+            }
+        });
         let title = profile.host.clone();
         self.install(
             pane,
             title,
             Some(Remote {
+                path_input,
+                _path_subscription: path_subscription,
+                connected: false,
                 profile,
                 session,
                 path: ".".into(),
                 entries: vec![],
                 metrics: None,
                 follow: true,
+                loading: true,
+                files_error: None,
+                requested_path: ".".into(),
+                progress: None,
+                directory: ShellDirectory::default(),
                 hidden: false,
                 disconnected: false,
                 status: "连接中…".into(),
@@ -182,18 +253,33 @@ impl Workspace {
         let r = slot.remote.as_mut().unwrap();
         match e {
             Event::Connected => {
+                r.connected = true;
                 r.status = "已连接".into();
                 r.session.send(Command::Monitor(focused));
                 r.session.send(Command::List(".".into()));
             }
             Event::Output(bytes) => {
                 let path = slot.pane.update(c, |p, c| p.feed(&bytes, c));
-                if let Some(path) = path.filter(|p| r.follow && p != &r.path) {
-                    r.session.send(Command::List(path));
+                if let Some(path) = path {
+                    r.observe_directory(path, None);
                 }
                 return;
             }
+            Event::Cwd { path, sampled } => r.observe_directory(path, Some(sampled)),
+            Event::Listing(path) => {
+                r.requested_path = path;
+                r.loading = true;
+                r.files_error = None;
+            }
+            Event::ListError(reason) => {
+                r.loading = false;
+                r.files_error = Some(reason);
+            }
             Event::Disconnected(reason) => {
+                r.loading = false;
+                r.progress = None;
+                r.files_error = Some(reason.clone());
+                r.connected = false;
                 r.status = reason;
                 r.disconnected = true;
                 r.metrics = None;
@@ -220,16 +306,29 @@ impl Workspace {
                 self.ask(dialogs::Request::Prompt { label, echo, reply }, w, c);
             }
             Event::Files { path, entries } => {
+                r.loading = false;
+                r.files_error = None;
+                if path != r.path || !r.path_input.read(c).focus_handle(c).is_focused(w) {
+                    r.path_input
+                        .update(c, |field, c| field.set_value(path.clone(), w, c));
+                }
                 r.path = path;
                 r.entries = entries;
             }
             Event::Metrics(metrics) => r.metrics = metrics,
-            Event::Progress(percent) => r.status = format!("传输 {percent}%"),
+            Event::Progress(percent) => {
+                r.progress = Some(percent);
+                r.status = format!("传输 {percent}%");
+            }
             Event::Done(message) => {
+                r.progress = None;
                 r.status = message;
                 r.session.send(Command::List(r.path.clone()));
             }
-            Event::Error(message) => r.status = message,
+            Event::Error(message) => {
+                r.progress = None;
+                r.status = message;
+            }
         }
         c.notify()
     }
@@ -275,5 +374,20 @@ impl Workspace {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Instant, ShellDirectory};
+    #[test]
+    fn newer_osc_wins_over_inflight_probe_and_later_probe_can_follow_again() {
+        let mut directory = ShellDirectory::default();
+        let old = Instant::now();
+        assert!(directory.observe("/osc".into(), None));
+        assert!(!directory.observe("/old".into(), Some(old)));
+        let later = directory.last_osc.unwrap() + std::time::Duration::from_secs(3);
+        assert!(directory.observe("/next".into(), Some(later)));
+        assert!(!directory.observe("/next".into(), Some(later)));
     }
 }

@@ -35,6 +35,29 @@ pub struct CachedRow {
     spans: Vec<(usize, ShapedLine)>,
 }
 
+// Relative sRGB luminance. Compute once per shaped style run.
+fn foreground(fg: u32, bg: u32) -> u32 {
+    fn luminance(rgb: u32) -> f32 {
+        let linear = |shift: u32| {
+            let value = ((rgb >> shift) & 255) as f32 / 255.;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+    }
+    let background = luminance(bg);
+    if background > 0.35 {
+        let ink = luminance(fg);
+        if (ink.max(background) + 0.05) / (ink.min(background) + 0.05) < 4.5 {
+            return 0x14181f;
+        }
+    }
+    fg
+}
+
 fn shape(
     text: String,
     color: u32,
@@ -90,6 +113,7 @@ impl CachedRow {
         let mut col = 0;
         for group in cells.chunk_by(|a, b| {
             a.fg == b.fg
+                && a.bg == b.bg
                 && a.bold == b.bold
                 && a.italic == b.italic
                 && a.underline == b.underline
@@ -106,7 +130,7 @@ impl CachedRow {
                         col,
                         shape(
                             text,
-                            first.fg,
+                            foreground(first.fg, first.bg),
                             first.bold,
                             first.italic,
                             first.underline,
@@ -205,7 +229,7 @@ impl Element for TerminalSurface {
                 cx,
             );
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                window.paint_quad(fill(bounds, rgb(0x171b21)));
+                window.paint_quad(fill(bounds, rgb(0x14181f)));
                 for (&row, line) in &pane.rows {
                     for (run, color) in &line.backgrounds {
                         window.paint_quad(fill(

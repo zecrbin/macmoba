@@ -18,6 +18,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 actions!(
     mobamac,
     [
+        SendTab,
+        SendBackTab,
         NewTab,
         ClosePane,
         SplitRight,
@@ -54,6 +56,8 @@ struct Workspace {
     profiles: Vec<Profile>,
     profile_revision: u64,
     collapsed: HashSet<String>,
+    sidebar_visible: bool,
+    sessions_folded: bool,
     message: String,
     dialog: Option<Dialog>,
     queued: VecDeque<dialogs::Request>,
@@ -70,10 +74,13 @@ fn button(
         .id(label)
         .flex_shrink_0()
         .cursor_pointer()
-        .rounded_sm()
-        .px_1()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(0x394453))
+        .bg(rgb(0x272f3b))
+        .px(px(6.))
         .py(px(2.))
-        .hover(|d| d.bg(rgb(0x475663)))
+        .hover(|d| d.bg(rgb(0x38475a)))
         .child(label)
         .on_click(cx.listener(move |v, _, w, c| {
             c.stop_propagation();
@@ -92,6 +99,8 @@ impl Workspace {
             profile_revision: 0,
             store,
             collapsed: HashSet::new(),
+            sidebar_visible: true,
+            sessions_folded: false,
             message: String::new(),
             dialog: None,
             queued: VecDeque::new(),
@@ -206,6 +215,65 @@ impl Workspace {
         self.monitor(true);
         c.notify();
     }
+    fn split_active(&mut self, axis: Axis, w: &mut Window, c: &mut Context<Self>) {
+        if let Some(r) = self.active().and_then(|id| self.remote(id)) {
+            self.connect(r.profile.clone(), Some(axis), w, c);
+        } else {
+            self.local(Some(axis), w, c);
+        }
+    }
+
+    fn reconnect(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if let Some(id) = self.active()
+            && let Some(remote) = self.remote(id)
+        {
+            self.connect(remote.profile.clone(), Some(Axis::Horizontal), w, c);
+            self.close_pane(id, w, c);
+        }
+    }
+
+    fn toolbar(&self, c: &Context<Self>) -> Div {
+        let divider = || div().mx_1().w(px(1.)).h(px(16.)).bg(rgb(0x404954));
+        row()
+            .px_2()
+            .h(px(34.))
+            .flex_shrink_0()
+            .bg(rgb(0x202630))
+            .border_b_1()
+            .border_color(rgb(0x2b3340))
+            .child(button("+ 新建会话", c, |v, w, c| v.edit(None, w, c)))
+            .child(button("导入 SSH", c, |v, _, c| {
+                v.update_profiles(c, |s| Ok(format!("已导入 {} 个会话", s.import_default()?)))
+            }))
+            .child(button("⌘O 快速连接", c, |v, w, c| v.search(w, c)))
+            .child(divider())
+            .child(button("◫ 垂直分屏", c, |v, w, c| {
+                v.split_active(Axis::Horizontal, w, c)
+            }))
+            .child(button("⊟ 水平分屏", c, |v, w, c| {
+                v.split_active(Axis::Vertical, w, c)
+            }))
+            .child(divider())
+            .child(button("清屏", c, |v, w, c| {
+                if let Some(id) = v.active() {
+                    v.slots[&id].pane.update(c, |p, c| {
+                        p.terminal.lock().unwrap().clear();
+                        w.focus(&p.focus);
+                        c.notify();
+                    });
+                }
+            }))
+            .child(if self.active().and_then(|id| self.remote(id)).is_some() {
+                button("重连", c, |v, w, c| v.reconnect(w, c)).into_any_element()
+            } else {
+                div()
+                    .px_2()
+                    .text_color(rgb(0x788390))
+                    .child("重连")
+                    .into_any_element()
+            })
+    }
+
     fn monitor(&self, on: bool) {
         if let Some(r) = self
             .active()
@@ -284,7 +352,7 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .text_size(px(12.))
-            .bg(rgb(0x151b20))
+            .bg(rgb(0x14181f))
             .text_color(rgb(0xe0e7ec));
         base = base.on_action(c.listener(|v, _: &CancelDialog, w, c| v.dismiss(w, c)));
         macro_rules! action {
@@ -300,13 +368,13 @@ impl Render for Workspace {
         }
         action!(NewTab, |v: &mut Self, w, c| v.local(None, w, c));
         action!(Search, |v: &mut Self, w, c| v.search(w, c));
-        action!(SplitRight, |v: &mut Self, w, c| v.local(
-            Some(Axis::Horizontal),
+        action!(SplitRight, |v: &mut Self, w, c| v.split_active(
+            Axis::Horizontal,
             w,
             c
         ));
-        action!(SplitDown, |v: &mut Self, w, c| v.local(
-            Some(Axis::Vertical),
+        action!(SplitDown, |v: &mut Self, w, c| v.split_active(
+            Axis::Vertical,
             w,
             c
         ));
@@ -324,32 +392,50 @@ impl Render for Workspace {
             .pl(px(84.))
             .h(px(36.))
             .flex_shrink_0()
-            .bg(rgb(0x252e35))
-            .window_control_area(WindowControlArea::Drag);
+            .bg(rgb(0x1b2028))
+            .window_control_area(WindowControlArea::Drag)
+            .child(button("◧", c, |v, _, _| {
+                v.sidebar_visible = !v.sidebar_visible
+            }));
         for (i, t) in self.tabs.iter().enumerate() {
             bar = bar.child(
                 row()
                     .id(("tab", i))
                     .px_2()
-                    .rounded_sm()
-                    .bg(rgb(if i == self.selected {
-                        0x40535b
+                    .h(px(31.))
+                    .rounded_t_md()
+                    .border_t_2()
+                    .border_color(rgb(if i == self.selected {
+                        0x3b82f6
                     } else {
-                        0x2c373f
+                        0x232a34
+                    }))
+                    .bg(rgb(if i == self.selected {
+                        0x2a3240
+                    } else {
+                        0x222832
                     }))
                     .cursor_pointer()
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(
+                        if self.remote(t.focused).is_some_and(|r| r.disconnected) {
+                            0xee796e
+                        } else {
+                            0x78bc96
+                        },
+                    )))
                     .child(self.slots[&t.focused].host.clone())
                     .child(button("×", c, move |v, w, c| v.close_tab(i, w, c)))
                     .on_click(c.listener(move |v, _, w, c| v.select(i, w, c))),
             );
         }
         base.child(bar.child(button("+", c, |v, w, c| v.local(None, w, c))))
+            .child(self.toolbar(c))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.sidebar(c))
+                    .when(self.sidebar_visible, |d| d.child(self.sidebar(c)))
                     .child(
                         div().flex_1().min_w_0().children(
                             self.tabs
@@ -373,6 +459,8 @@ impl Render for Workspace {
 }
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("tab", SendTab, Some("MobaTerminal")),
+        KeyBinding::new("shift-tab", SendBackTab, Some("MobaTerminal")),
         KeyBinding::new("cmd-t", NewTab, None),
         KeyBinding::new("cmd-w", ClosePane, None),
         KeyBinding::new("cmd-d", SplitRight, None),

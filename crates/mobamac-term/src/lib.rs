@@ -228,8 +228,8 @@ fn color(c: Color, colors: &Colors) -> u32 {
         return rgb(v);
     }
     const ANSI: [u32; 16] = [
-        0x202329, 0xde625f, 0x86bb75, 0xd8b56d, 0x729eda, 0xbe89c9, 0x72c0bf, 0xd2d7df, 0x6e7888,
-        0xf68883, 0xa1d791, 0xefd48c, 0x92bdf9, 0xdba6e5, 0x99ddda, 0xf2f4f6,
+        0x252b35, 0xe18189, 0x98bd80, 0xd6b57e, 0x76a9db, 0xba92ce, 0x77b9bd, 0xb8c1ce, 0x647082,
+        0xf19ca2, 0xb0ce99, 0xe6c998, 0x97bfe7, 0xcda9df, 0x98cdd0, 0xe4e9f0,
     ];
     match index {
         0..16 => ANSI[index],
@@ -242,7 +242,7 @@ fn color(c: Color, colors: &Colors) -> u32 {
             let v = (8 + (index - 232) * 10) as u8;
             u32::from_be_bytes([0, v, v, v])
         }
-        i if i == NamedColor::Background as usize => 0x171a20,
+        i if i == NamedColor::Background as usize => 0x14181f,
         _ => 0xd2d7df,
     }
 }
@@ -272,6 +272,7 @@ pub fn encode(event: &InputEvent, mode: TermMode) -> Vec<u8> {
         }
         InputEvent::Paste(text) => text.as_bytes().to_vec(),
         InputEvent::Enter => vec![b'\r'],
+        InputEvent::BackTab => b"\x1b[Z".to_vec(),
         InputEvent::Tab => vec![b'\t'],
         InputEvent::Escape => vec![0x1b],
         InputEvent::Backspace => vec![0x7f],

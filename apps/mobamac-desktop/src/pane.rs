@@ -231,7 +231,7 @@ impl Pane {
         } else {
             match key {
                 "enter" => Some(InputEvent::Enter),
-                "tab" => Some(InputEvent::Tab),
+
                 "escape" => Some(InputEvent::Escape),
                 "backspace" => Some(InputEvent::Backspace),
                 "up" => Some(InputEvent::Arrow(Arrow::Up)),
@@ -256,6 +256,15 @@ impl Render for Pane {
             .size_full()
             .overflow_hidden()
             .track_focus(&self.focus)
+            .key_context("MobaTerminal")
+            .on_action(cx.listener(|p, _: &crate::SendTab, _, cx| {
+                p.send(InputEvent::Tab, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|p, _: &crate::SendBackTab, _, cx| {
+                p.send(InputEvent::BackTab, cx);
+                cx.stop_propagation();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, event: &MouseDownEvent, w, cx| {
@@ -311,6 +320,53 @@ mod tests {
     use gpui::{Modifiers, MouseButton, MouseDownEvent, TestAppContext, VisualTestContext};
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[gpui::test]
+    fn root_routes_shell_keys_without_moving_focus(cx: &mut TestAppContext) {
+        use gpui::AppContext;
+        cx.update(|c| {
+            gpui_component::init(c);
+            crate::bind_keys(c);
+        });
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let sink = writes.clone();
+        let mut handle = None;
+        let (_, cx) = cx.add_window_view(|w, c| {
+            let pane = c.new(|c| {
+                Pane::new(
+                    Arc::new(Mutex::new(Terminal::new(80, 24, "host"))),
+                    move |bytes| sink.borrow_mut().extend(bytes),
+                    |_, _| (),
+                    c,
+                )
+            });
+            let focus = pane.read(c).focus.clone();
+            let root = gpui_component::Root::new(pane, w, c);
+            w.focus(&focus);
+            handle = Some(focus);
+            root
+        });
+        let focus = handle.unwrap();
+        for (key, bytes) in [
+            ("tab", b"\t".as_slice()),
+            ("shift-tab", b"\x1b[Z"),
+            ("enter", b"\r"),
+            ("backspace", b"\x7f"),
+            ("escape", b"\x1b"),
+            ("up", b"\x1b[A"),
+            ("down", b"\x1b[B"),
+            ("right", b"\x1b[C"),
+            ("left", b"\x1b[D"),
+            ("ctrl-c", b"\x03"),
+            ("ctrl-d", b"\x04"),
+            ("ctrl-r", b"\x12"),
+            ("ctrl-l", b"\x0c"),
+        ] {
+            cx.simulate_keystrokes(key);
+            assert_eq!(writes.take(), bytes, "{key}");
+            assert!(cx.update(|w, _| focus.is_focused(w)), "{key}");
+        }
+    }
 
     #[gpui::test]
     fn terminal_mouse_copy_and_paste_route_to_focused_transport(cx: &mut TestAppContext) {

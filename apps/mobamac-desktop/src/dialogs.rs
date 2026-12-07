@@ -13,7 +13,6 @@ pub(super) enum Request {
         reply: oneshot::Sender<String>,
     },
     Mkdir(EntityId),
-    Path(EntityId),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Method {
@@ -156,12 +155,6 @@ impl Workspace {
         let (title, masked, value) = match &request {
             Request::Prompt { label, echo, .. } => (label.clone(), !*echo, String::new()),
             Request::Mkdir(_) => ("新建远程目录".into(), false, String::new()),
-            Request::Path(id) => {
-                let Some(remote) = self.slots.get(id).and_then(|s| s.remote.as_ref()) else {
-                    return;
-                };
-                ("跳转到远程目录".into(), false, remote.path.clone())
-            }
         };
         let mut d = Dialog::new(title, Kind::Ask(request));
         d.field("输入", value, "", masked, w, c);
@@ -260,11 +253,6 @@ impl Workspace {
                     match request {
                         Request::Prompt { reply, .. } => {
                             let _ = reply.send(value);
-                        }
-                        Request::Path(id) => {
-                            if let Some(r) = self.slots.get(&id).and_then(|s| s.remote.as_ref()) {
-                                r.session.send(Command::List(value));
-                            }
                         }
                         Request::Mkdir(id) => {
                             if value.is_empty()

@@ -20,6 +20,7 @@ use tokio::{
 };
 
 struct Endpoint {
+    fallback_attempt: Option<usize>,
     agent_key: Option<russh::keys::PublicKey>,
     allowed_forward: Option<u16>,
     channel: Option<Channel<Msg>>,
@@ -150,6 +151,47 @@ impl server::Handler for Endpoint {
         session: &mut Session,
     ) -> Result<()> {
         ensure!(name == "sftp" && self.allowed_forward.is_none());
+        if self.fallback_attempt.is_some() {
+            return Ok(session.channel_failure(id)?);
+        }
+        self.start_sftp(id, session)
+    }
+
+    async fn exec_request(
+        &mut self,
+        id: ChannelId,
+        command: &[u8],
+        session: &mut Session,
+    ) -> Result<()> {
+        let Some(attempt) = self.fallback_attempt.as_mut() else {
+            return Ok(session.channel_failure(id)?);
+        };
+        let commands: [&[u8]; 3] = [
+            b"/usr/lib/openssh/sftp-server",
+            b"/usr/libexec/sftp-server",
+            b"sftp-server",
+        ];
+        ensure!(
+            Some(&command) == commands.get(*attempt),
+            "unexpected fallback order"
+        );
+        *attempt += 1;
+        if *attempt == 1 {
+            return Ok(session.channel_failure(id)?);
+        }
+        if *attempt == 2 {
+            // SSH accepted the exec request but the shell could not find the binary.
+            session.channel_success(id)?;
+            session.exit_status_request(id, 127)?;
+            session.eof(id)?;
+            return Ok(session.close(id)?);
+        }
+        self.start_sftp(id, session)
+    }
+}
+
+impl Endpoint {
+    fn start_sftp(&mut self, id: ChannelId, session: &mut Session) -> Result<()> {
         let executable = ["/usr/libexec/sftp-server", "/usr/lib/openssh/sftp-server"]
             .into_iter()
             .find(|p| Path::new(p).is_file())
@@ -169,6 +211,7 @@ impl server::Handler for Endpoint {
             .take()
             .context("session channel")?
             .into_stream();
+        session.extended_data(id, 1, b"starting subsystem".to_vec())?;
         session.channel_success(id)?;
         tokio::spawn(async move {
             let _ = io::copy_bidirectional(&mut channel, &mut subsystem).await;
@@ -184,6 +227,15 @@ async fn endpoint(
     directory: &Path,
     agent_key: Option<russh::keys::PublicKey>,
 ) -> Result<Hop> {
+    endpoint_with_sftp_mode(next, directory, agent_key, None).await
+}
+
+async fn endpoint_with_sftp_mode(
+    next: Option<u16>,
+    directory: &Path,
+    agent_key: Option<russh::keys::PublicKey>,
+    fallback_attempt: Option<usize>,
+) -> Result<Hop> {
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let host_key = key.public_key().clone();
     let config = Arc::new(server::Config {
@@ -193,6 +245,7 @@ async fn endpoint(
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     let handler = Endpoint {
+        fallback_attempt,
         agent_key,
         allowed_forward: next,
         directory: directory.to_owned(),
@@ -209,6 +262,17 @@ async fn endpoint(
         auth: Authentication::Password("loopback".into()),
         host_key,
     })
+}
+
+#[tokio::test]
+async fn refused_subsystem_falls_back_to_working_exec() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let hop = endpoint_with_sftp_mode(None, dir.path(), None, Some(0)).await?;
+    let conn = Connection::connect(&[hop]).await?;
+    let transfer = conn.sftp().await?;
+    transfer.mkdir("via-exec").await?;
+    assert!(dir.path().join("via-exec").is_dir());
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

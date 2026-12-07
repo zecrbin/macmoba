@@ -35,6 +35,7 @@ pub enum Command {
     Input(Vec<u8>),
     Resize(u16, u16),
     Monitor(bool),
+    Follow(bool),
     List(String),
     Mkdir(String),
     Delete { path: String, directory: bool },
@@ -44,6 +45,12 @@ pub enum Command {
 pub enum Event {
     Connected,
     Output(Vec<u8>),
+    Cwd {
+        path: String,
+        sampled: std::time::Instant,
+    },
+    Listing(String),
+    ListError(String),
     Disconnected(String),
     Trust {
         host: String,
@@ -339,14 +346,37 @@ async fn run(
     let (enabled, updates) = watch::channel(false);
     let mut workers = tokio::task::JoinSet::new();
     workers.spawn(files_worker(connection.clone(), requests, events.clone()));
+    let (schedule, deadlines) = watch::channel(None);
+    let mut active = false;
+    let mut follow = true;
+    workers.spawn(super::cwd::monitor(
+        connection.clone(),
+        deadlines,
+        events.clone(),
+    ));
     workers.spawn(monitor(connection, updates, events.clone()));
     loop {
         tokio::select! {
             cmd=rx.recv()=>match cmd{
                 None=>break,
-                Some(Command::Input(data))=>ch.data(&data[..]).await?,
+                Some(Command::Input(data)) => {
+                    ch.data(&data[..]).await?;
+                    if active && follow && matches!(data.as_slice(), b"\r" | b"\n") {
+                        schedule.send_replace(Some(tokio::time::Instant::now() + Duration::from_millis(350)));
+                    }
+                }
                 Some(Command::Resize(w,h))=>ch.window_change(w as u32,h as u32,0,0).await?,
-                Some(Command::Monitor(on))=>{enabled.send_if_modified(|prev|{let changed=*prev!=on;*prev=on;changed});},
+                Some(Command::Monitor(on)) => {
+                    if active != on {
+                        active = on;
+                        enabled.send_replace(on);
+                        schedule.send_replace((active && follow).then(tokio::time::Instant::now));
+                    }
+                }
+                Some(Command::Follow(on)) => {
+                    follow = on;
+                    schedule.send_replace((active && follow).then(tokio::time::Instant::now));
+                }
                 Some(cmd)=>files.send(cmd).map_err(|_|anyhow::anyhow!("SFTP stopped"))?,
             },
             msg=ch.wait()=>match msg{
@@ -384,16 +414,34 @@ async fn files_worker(
 ) {
     let mut transfer = None;
     while let Some(cmd) = requests.recv().await {
-        let result = async {
-            if transfer.is_none() {
-                transfer = Some(conn.sftp().await?)
-            }
-            file_command(transfer.as_ref().unwrap(), cmd, &events).await
+        let listing = matches!(cmd, Command::List(_));
+        if let Command::List(path) = &cmd
+            && emit(&events, Event::Listing(path.clone())).await.is_err()
+        {
+            return;
         }
-        .await;
+        let result = match transfer.take() {
+            Some(sftp) => Ok(sftp),
+            None => conn.sftp().await,
+        };
+        let result = match result {
+            Ok(sftp) => {
+                let result = file_command(&sftp, cmd, &events).await;
+                if result.is_ok() {
+                    transfer = Some(sftp);
+                }
+                result
+            }
+            Err(err) => Err(err),
+        };
         if let Err(e) = result {
-            transfer = None;
-            if emit(&events, Event::Error(format!("{e:#}"))).await.is_err() {
+            let message = format!("{e:#}");
+            let event = if listing {
+                Event::ListError(message)
+            } else {
+                Event::Error(message)
+            };
+            if emit(&events, event).await.is_err() {
                 return;
             }
         }

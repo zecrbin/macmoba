@@ -1,10 +1,12 @@
 //! Asynchronous SSH route with a separately authenticated transport for each hop.
+mod cwd;
 pub mod engine;
 mod metrics;
 pub mod transfer;
 mod trust;
 
 use anyhow::{Context, Result, ensure};
+use futures::{Stream, StreamExt, stream};
 use russh::{Channel, ChannelMsg, client, keys::PublicKey};
 use std::sync::Arc;
 use transfer::Transfer;
@@ -103,11 +105,78 @@ impl Connection {
     pub async fn sftp(&self) -> Result<Transfer> {
         let mut channel = self.channel().await?;
         channel.request_subsystem(true, "sftp").await?;
-        ensure!(
-            matches!(channel.wait().await, Some(ChannelMsg::Success)),
-            "server refused SFTP subsystem"
-        );
-        Transfer::new(channel.into_stream()).await
+        let refusal = match wait_sftp_reply(&mut channel).await {
+            Ok(()) => {
+                return Transfer::new(channel.into_stream())
+                    .await
+                    .context("SFTP 协议初始化失败");
+            }
+            Err(reason) => reason,
+        };
+        let _ = channel.close().await;
+        let mut errors = vec![format!("SFTP 子系统：{refusal:#}")];
+        for executable in [
+            "/usr/lib/openssh/sftp-server",
+            "/usr/libexec/sftp-server",
+            "sftp-server",
+        ] {
+            match self.exec_sftp(executable).await {
+                Ok(transfer) => return Ok(transfer),
+                Err(error) => errors.push(format!("{executable}：{error:#}")),
+            }
+        }
+        anyhow::bail!("{}", errors.join("；"))
+    }
+
+    async fn exec_sftp(&self, executable: &str) -> Result<Transfer> {
+        let mut channel = self.channel().await?;
+        channel.exec(true, executable).await?;
+        if let Err(error) = wait_sftp_reply(&mut channel).await {
+            let _ = channel.close().await;
+            return Err(error);
+        }
+        Transfer::new(channel.into_stream())
+            .await
+            .context("未能建立 SFTP 协议连接")
+    }
+}
+
+async fn wait_sftp_reply(channel: &mut Channel<client::Msg>) -> Result<()> {
+    let messages = stream::unfold(channel, async |channel| {
+        channel.wait().await.map(|msg| (msg, channel))
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        sftp_acknowledgement(messages),
+    )
+    .await
+    .context("等待服务器确认超时")?
+}
+
+async fn sftp_acknowledgement(messages: impl Stream<Item = ChannelMsg>) -> Result<()> {
+    futures::pin_mut!(messages);
+    while let Some(message) = messages.next().await {
+        match message {
+            ChannelMsg::Success => return Ok(()),
+            ChannelMsg::Failure => anyhow::bail!("服务器拒绝请求"),
+            ChannelMsg::Eof | ChannelMsg::Close => anyhow::bail!("服务器在确认前关闭通道"),
+            _ => continue,
+        }
+    }
+    anyhow::bail!("未收到服务器确认，通道已结束")
+}
+
+#[cfg(test)]
+mod sftp_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn window_adjusted_before_success_accepts_sftp() {
+        let messages = [
+            ChannelMsg::WindowAdjusted { new_size: 32768 },
+            ChannelMsg::Success,
+        ];
+        sftp_acknowledgement(stream::iter(messages)).await.unwrap();
     }
 }
 

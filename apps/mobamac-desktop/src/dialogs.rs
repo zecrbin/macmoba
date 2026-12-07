@@ -106,6 +106,7 @@ impl Dialog {
 }
 impl Workspace {
     fn show_dialog(&mut self, d: Dialog, w: &mut Window, c: &mut Context<Self>) {
+        self.close_file_menu(w, c);
         d.fields[0].state.update(c, |field, c| field.focus(w, c));
         self.dialog = Some(d);
         c.notify();

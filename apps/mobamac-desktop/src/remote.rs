@@ -360,10 +360,11 @@ impl Workspace {
         })
         .detach();
     }
-    pub fn download(&self, id: EntityId, name: String, c: &Context<Self>) {
-        let Some(r) = self.remote(id) else { return };
-        let remote = join(&r.path, &name);
-        let rx = c.prompt_for_new_path(Path::new(&expand("~/Downloads")), Some(&name));
+    pub fn download(&self, id: EntityId, remote: String, name: &str, c: &Context<Self>) {
+        if self.remote(id).is_none() {
+            return;
+        }
+        let rx = c.prompt_for_new_path(Path::new(&expand("~/Downloads")), Some(name));
         c.spawn(async move |v, c| {
             if let Ok(Ok(Some(local))) = rx.await {
                 let _ = v.update(c, |v, _| {
@@ -379,7 +380,192 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Instant, ShellDirectory};
+    use super::{
+        InputEvent, InputState, Instant, Pane, Profile, Remote, ShellDirectory, Workspace, engine,
+    };
+    use gpui::{
+        AppContext, Context, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
+        TestAppContext, VisualTestContext, Window, point, px, size,
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    const FILE: &str = "/work/report.txt";
+    const DIRECTORY: &str = "/work/team's files";
+
+    fn files_workspace(
+        w: &mut Window,
+        c: &mut Context<Workspace>,
+        writes: Rc<RefCell<Vec<Vec<u8>>>>,
+    ) -> Workspace {
+        let mut workspace = Workspace::new(None, w, c);
+        workspace.sessions_folded = true;
+        let pane = Pane::open_remote(
+            "test-host",
+            move |bytes| writes.borrow_mut().push(bytes),
+            |_, _| {},
+            c,
+        );
+        let path_input = c.new(|c| InputState::new(w, c).default_value("/work"));
+        let subscription = c.subscribe_in(&path_input, w, |_, _, _: &InputEvent, _, _| {});
+        let (session, _) = engine::start(vec![], 80, 24);
+        workspace.install(
+            pane,
+            "test-host".into(),
+            Some(Remote {
+                path_input,
+                _path_subscription: subscription,
+                connected: true,
+                profile: Profile {
+                    host: "test-host".into(),
+                    ..Profile::default()
+                },
+                session,
+                path: "/work".into(),
+                entries: [("report.txt", false), ("team's files", true)]
+                    .into_iter()
+                    .map(|(name, directory)| engine::Entry {
+                        name: name.into(),
+                        directory,
+                        size: 12,
+                        mtime: 0,
+                    })
+                    .collect(),
+                metrics: None,
+                follow: false,
+                loading: false,
+                files_error: None,
+                requested_path: "/work".into(),
+                progress: None,
+                directory: ShellDirectory::default(),
+                hidden: false,
+                disconnected: false,
+                status: String::new(),
+            }),
+            None,
+            w,
+            c,
+        );
+        workspace
+    }
+
+    fn right_click(cx: &mut VisualTestContext, row: &'static str) -> Point<Pixels> {
+        let bounds = cx.debug_bounds(row).expect("可见的 Files 行");
+        let position = point(bounds.right() - px(4.), bounds.center().y);
+        cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
+        position
+    }
+
+    fn click_menu(cx: &mut VisualTestContext, label: &'static str) {
+        let position = cx.debug_bounds(label).expect(label).center();
+        cx.simulate_click(position, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn files_file_context_menu(cx: &mut TestAppContext) {
+        check_file_context_menu(cx);
+    }
+
+    fn check_file_context_menu(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (workspace, cx) = cx.add_window_view(|w, c| files_workspace(w, c, Rc::default()));
+        cx.simulate_resize(size(px(370.), px(400.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("entry//work/report.txt").is_some());
+        assert!(cx.debug_bounds("删除远端项目").is_none());
+        assert!(cx.debug_bounds("下载文件").is_none());
+
+        let anchor = right_click(cx, "entry//work/report.txt");
+        let menu = cx.debug_bounds("files-context-menu").expect("文件右键菜单");
+        assert!(menu.right() <= px(370.) && menu.bottom() <= px(400.));
+        assert!(menu.contains(&anchor));
+        assert!(cx.debug_bounds("打开目录").is_none());
+        click_menu(cx, "复制远端路径");
+        assert_eq!(
+            cx.cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some(FILE)
+        );
+        assert!(cx.update(|_, c| workspace.read(c).file_menu.is_none()));
+
+        right_click(cx, "entry//work/report.txt");
+        click_menu(cx, "下载到本地...");
+        assert!(cx.cx.did_prompt_for_new_path());
+        cx.cx.simulate_new_path_selection(|_| None);
+
+        right_click(cx, "entry//work/report.txt");
+        click_menu(cx, "删除文件...");
+        assert_eq!(
+            cx.cx.pending_prompt(),
+            Some(("删除远端项目？".into(), FILE.into()))
+        );
+        cx.cx.simulate_prompt_answer("取消");
+    }
+
+    #[gpui::test]
+    fn files_directory_context_menu(cx: &mut TestAppContext) {
+        check_directory_context_menu(cx);
+    }
+
+    fn check_directory_context_menu(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let (workspace, cx) = cx.add_window_view(|w, c| files_workspace(w, c, writes.clone()));
+        cx.simulate_resize(size(px(370.), px(400.)));
+        cx.run_until_parked();
+        right_click(cx, "entry//work/team's files");
+        assert!(cx.debug_bounds("打开目录").is_some());
+        assert!(cx.debug_bounds("下载到本地...").is_none());
+        cx.simulate_keystrokes("escape");
+        assert!(cx.update(|_, c| workspace.read(c).file_menu.is_none()));
+
+        right_click(cx, "entry//work/team's files");
+        cx.simulate_click(point(px(10.), px(385.)), Modifiers::none());
+        assert!(cx.update(|_, c| workspace.read(c).file_menu.is_none()));
+
+        right_click(cx, "entry//work/team's files");
+        click_menu(cx, "复制远端路径");
+        assert_eq!(
+            cx.cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some(DIRECTORY)
+        );
+
+        right_click(cx, "entry//work/team's files");
+        click_menu(cx, "在终端贴入 cd");
+        assert_eq!(
+            writes.borrow().as_slice(),
+            &[b"cd '/work/team'\\''s files'".to_vec()]
+        );
+
+        right_click(cx, "entry//work/team's files");
+        click_menu(cx, "删除目录...");
+        assert_eq!(
+            cx.cx.pending_prompt(),
+            Some(("删除远端项目？".into(), DIRECTORY.into()))
+        );
+        cx.cx.simulate_prompt_answer("取消");
+    }
+
+    #[gpui::test]
+    fn files_double_click_downloads(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (_, cx) = cx.add_window_view(|w, c| files_workspace(w, c, Rc::default()));
+        let position = cx.debug_bounds("entry//work/report.txt").unwrap().center();
+        cx.simulate_event(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 2,
+            ..Default::default()
+        });
+        cx.simulate_event(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 2,
+            ..Default::default()
+        });
+        assert!(cx.cx.did_prompt_for_new_path());
+        cx.cx.simulate_new_path_selection(|_| None);
+    }
+
     #[test]
     fn newer_osc_wins_over_inflight_probe_and_later_probe_can_follow_again() {
         let mut directory = ShellDirectory::default();

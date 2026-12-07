@@ -60,6 +60,7 @@ struct Workspace {
     sessions_folded: bool,
     message: String,
     dialog: Option<Dialog>,
+    file_menu: Option<sidebar::FileMenu>,
     queued: VecDeque<dialogs::Request>,
 }
 fn row() -> Div {
@@ -103,6 +104,7 @@ impl Workspace {
             sessions_folded: false,
             message: String::new(),
             dialog: None,
+            file_menu: None,
             queued: VecDeque::new(),
         };
         v.reload(cx);
@@ -345,7 +347,7 @@ impl Workspace {
     }
 }
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, c: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, c: &mut Context<Self>) -> impl IntoElement {
         let mut base = div()
             .relative()
             .size_full()
@@ -361,6 +363,7 @@ impl Render for Workspace {
                     if v.dialog.is_some() {
                         return;
                     }
+                    v.close_file_menu(w, c);
                     ($f)(v, w, c);
                     c.notify()
                 }));
@@ -445,6 +448,7 @@ impl Render for Workspace {
                     ),
             )
             .child(self.status_bar(c))
+            .children(self.render_file_menu(w, c))
             .when(self.dialog.is_some(), |d| {
                 d.child(
                     div()

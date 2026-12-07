@@ -8,6 +8,23 @@ const MUTED: u32 = 0x93a1b5;
 const GREEN: u32 = 0x72c69b;
 const GOLD: u32 = 0xd5ac69;
 const BLUE: u32 = 0x83b5e6;
+const RED: u32 = 0xe8807a;
+const FILE_SIZE_WIDTH: f32 = 48.;
+
+#[derive(Clone)]
+struct FileTarget {
+    id: EntityId,
+    path: String,
+    name: String,
+    directory: bool,
+}
+
+pub(super) struct FileMenu {
+    target: FileTarget,
+    position: Point<Pixels>,
+    focus: FocusHandle,
+    previous_focus: Option<FocusHandle>,
+}
 
 fn section() -> Div {
     div().flex().flex_col().min_h_0().overflow_hidden()
@@ -50,6 +67,7 @@ fn icon_button(
     action: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
 ) -> Stateful<Div> {
     button(label, c, action)
+        .debug_selector(|| hint.into())
         .w(px(21.))
         .h(px(20.))
         .p_0()
@@ -360,8 +378,7 @@ impl Workspace {
             .text_color(rgb(MUTED))
             .text_size(px(10.))
             .child(div().flex_1().child("名称"))
-            .child(div().w(px(48.)).child("大小"))
-            .child(div().w(px(46.)).child("操作"));
+            .child(div().w(px(FILE_SIZE_WIDTH)).flex_shrink_0().child("大小"));
         let area = area.child(nav).child(actions).child(cols);
         if r.loading {
             return area.child(centered("加载中..."));
@@ -430,10 +447,13 @@ impl Workspace {
         entry: &engine::Entry,
         c: &Context<Self>,
     ) -> Stateful<Div> {
-        let path = remote::join(base, &entry.name);
-        let directory = entry.directory;
-        let name = entry.name.clone();
-        let marker = if directory {
+        let target = FileTarget {
+            id,
+            path: remote::join(base, &entry.name),
+            name: entry.name.clone(),
+            directory: entry.directory,
+        };
+        let marker = if target.directory {
             folder()
         } else {
             div()
@@ -445,22 +465,19 @@ impl Workspace {
                 .border_color(rgb(BLUE))
                 .bg(rgb(0x2d4357))
         };
-        let mut actions = row().w(px(46.)).justify_end();
-        if !directory {
-            actions = actions.child(icon_button("↓", "下载文件", c, move |v, _, c| {
-                v.download(id, name.clone(), c)
-            }));
-        }
         let modified = DateTime::from_timestamp(entry.mtime.into(), 0).map(|time| {
             time.with_timezone(&Local)
                 .format("%Y-%m-%d %H:%M")
                 .to_string()
         });
-        let dest = path.clone();
-        let line = row()
-            .id(SharedString::from(format!("entry/{path}")))
+        let open_target = target.clone();
+        let row_id = SharedString::from(format!("entry/{}", target.path));
+        row()
+            .id(row_id.clone())
+            .debug_selector(|| row_id.to_string())
             .px_2()
             .h(px(25.))
+            .cursor_pointer()
             .hover(|d| d.bg(rgb(0x252e3a)))
             .child(marker)
             .child(
@@ -478,30 +495,154 @@ impl Workspace {
             )
             .child(
                 div()
-                    .w(px(48.))
+                    .w(px(FILE_SIZE_WIDTH))
+                    .flex_shrink_0()
                     .font_family("Menlo")
                     .text_size(px(10.))
                     .text_color(rgb(MUTED))
-                    .child(if directory {
+                    .child(if target.directory {
                         "—".into()
                     } else {
                         size_text(entry.size)
                     }),
             )
-            .child(actions.child(icon_button(
-                "×",
-                "删除远端项目",
+            .on_click(c.listener(move |v, e: &ClickEvent, _, c| {
+                if e.click_count() == 2 {
+                    v.open_file_target(&open_target, c);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                c.listener(move |v, e: &MouseDownEvent, w, c| {
+                    c.stop_propagation();
+                    v.close_file_menu(w, c);
+                    let focus = c.focus_handle();
+                    let previous_focus = w.focused(c);
+                    w.focus(&focus);
+                    v.file_menu = Some(FileMenu {
+                        target: target.clone(),
+                        position: e.position,
+                        focus,
+                        previous_focus,
+                    });
+                    c.notify();
+                }),
+            )
+    }
+
+    fn open_file_target(&self, target: &FileTarget, c: &Context<Self>) {
+        if target.directory {
+            self.list_path(target.id, target.path.clone());
+        } else {
+            self.download(target.id, target.path.clone(), &target.name, c);
+        }
+    }
+
+    pub(super) fn close_file_menu(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if let Some(menu) = self.file_menu.take() {
+            if menu.focus.is_focused(w) {
+                if let Some(focus) = menu.previous_focus {
+                    w.focus(&focus);
+                } else {
+                    w.blur();
+                }
+            }
+            c.notify();
+        }
+    }
+
+    pub(super) fn render_file_menu(&self, w: &Window, c: &Context<Self>) -> Option<Deferred> {
+        let menu = self.file_menu.as_ref()?;
+        let target = &menu.target;
+        let open_label = if target.directory {
+            "打开目录"
+        } else {
+            "下载到本地..."
+        };
+        let delete_label = if target.directory {
+            "删除目录..."
+        } else {
+            "删除文件..."
+        };
+        let open = target.clone();
+        let copy_path = target.path.clone();
+        let cd = target.clone();
+        let delete = target.clone();
+        let menu_element = div()
+            .id("files-context-menu")
+            .debug_selector(|| "files-context-menu".into())
+            .w(px(164.))
+            .max_w(w.viewport_size().width)
+            .max_h(w.viewport_size().height)
+            .overflow_y_scroll()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x394453))
+            .bg(rgb(0x212833))
+            .shadow_lg()
+            .occlude()
+            .track_focus(&menu.focus)
+            .on_mouse_down_out(c.listener(|v, e: &MouseDownEvent, w, c| {
+                if e.button == MouseButton::Left {
+                    v.close_file_menu(w, c);
+                }
+            }))
+            .on_key_down(c.listener(|v, e: &KeyDownEvent, w, c| {
+                if e.keystroke.key == "escape" {
+                    c.stop_propagation();
+                    v.close_file_menu(w, c);
+                }
+            }))
+            .child(file_menu_item(open_label, false, c, move |v, _, c| {
+                v.open_file_target(&open, c);
+            }))
+            .child(file_menu_item(
+                "复制远端路径",
+                false,
                 c,
-                move |v, w, c| v.delete_remote(id, path.clone(), directory, w, c),
-            )));
-        line.when(directory, |line| {
-            line.cursor_pointer()
-                .on_click(c.listener(move |v, e: &ClickEvent, _, _| {
-                    if e.click_count() == 2 {
-                        v.list_path(id, dest.clone());
-                    }
-                }))
-        })
+                move |_, _, c| {
+                    c.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                },
+            ))
+            .when(target.directory, |d| {
+                d.child(file_menu_item(
+                    "在终端贴入 cd",
+                    false,
+                    c,
+                    move |v, w, c| {
+                        v.paste_remote_cd(&cd, w, c);
+                    },
+                ))
+            })
+            .child(div().my(px(3.)).h(px(1.)).bg(rgb(EDGE)))
+            .child(file_menu_item(delete_label, true, c, move |v, w, c| {
+                v.delete_remote(delete.id, delete.path.clone(), delete.directory, w, c);
+            }));
+        Some(
+            deferred(
+                anchored()
+                    .position(menu.position)
+                    .snap_to_window()
+                    .child(menu_element),
+            )
+            .with_priority(1),
+        )
+    }
+
+    fn paste_remote_cd(&mut self, target: &FileTarget, w: &mut Window, c: &mut Context<Self>) {
+        // An unbracketed paste sends terminal control bytes as keystrokes.
+        if target.path.bytes().any(|b| b.is_ascii_control()) {
+            self.message = "路径含控制字符，无法安全贴入终端".into();
+            return;
+        }
+        if let Some(slot) = self.slots.get(&target.id) {
+            let command = format!("cd '{}'", target.path.replace('\'', "'\\''"));
+            slot.pane.update(c, |pane, c| {
+                w.focus(&pane.focus);
+                pane.send(mobamac_term::InputEvent::Paste(command), c);
+            });
+        }
     }
 
     fn delete_remote(
@@ -552,7 +693,7 @@ impl Workspace {
             .child(dot(if r.connected {
                 GREEN
             } else if r.disconnected {
-                0xe8807a
+                RED
             } else {
                 GOLD
             }))
@@ -609,4 +750,27 @@ impl Workspace {
         }
         bar
     }
+}
+
+fn file_menu_item(
+    label: &'static str,
+    destructive: bool,
+    c: &Context<Workspace>,
+    action: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) -> Stateful<Div> {
+    row()
+        .id(label)
+        .debug_selector(|| label.into())
+        .h(px(25.))
+        .px_2()
+        .rounded_sm()
+        .cursor_pointer()
+        .hover(|d| d.bg(rgb(0x303a48)))
+        .when(destructive, |d| d.text_color(rgb(RED)))
+        .child(label)
+        .on_click(c.listener(move |v, _, w, c| {
+            c.stop_propagation();
+            v.close_file_menu(w, c);
+            action(v, w, c);
+        }))
 }

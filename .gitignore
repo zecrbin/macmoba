@@ -1,2 +1,9 @@
 target/
+dist/
+*.dmg
+*.app/
+*.log
 .DS_Store
+.env
+.vscode/
+.idea/

@@ -166,20 +166,6 @@ async fn sftp_acknowledgement(messages: impl Stream<Item = ChannelMsg>) -> Resul
     anyhow::bail!("未收到服务器确认，通道已结束")
 }
 
-#[cfg(test)]
-mod sftp_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn window_adjusted_before_success_accepts_sftp() {
-        let messages = [
-            ChannelMsg::WindowAdjusted { new_size: 32768 },
-            ChannelMsg::Success,
-        ];
-        sftp_acknowledgement(stream::iter(messages)).await.unwrap();
-    }
-}
-
 async fn authenticate(session: &mut client::Handle<HostVerifier>, hop: &Hop) -> Result<()> {
     let user = hop.user.as_str();
     let success = match &hop.auth {
@@ -231,4 +217,18 @@ async fn authenticate(session: &mut client::Handle<HostVerifier>, hop: &Hop) -> 
     };
     ensure!(success, "authentication failed for {}@{}", user, hop.host);
     Ok(())
+}
+
+#[cfg(test)]
+mod sftp_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn window_adjusted_before_success_accepts_sftp() {
+        let messages = [
+            ChannelMsg::WindowAdjusted { new_size: 32768 },
+            ChannelMsg::Success,
+        ];
+        sftp_acknowledgement(stream::iter(messages)).await.unwrap();
+    }
 }

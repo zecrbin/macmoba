@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mobamac-core", "crates/mobamac-term", "crates/mobamac-ssh", "apps/mobamac-desktop"]
+members = ["crates/mobamac-core", "crates/mobamac-store", "crates/mobamac-term", "crates/mobamac-ssh", "apps/mobamac-desktop"]
 resolver = "3"
 
 [workspace.package]
@@ -8,6 +8,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+mobamac-store = { path = "crates/mobamac-store" }
 mobamac-core = { path = "crates/mobamac-core" }
 mobamac-term = { path = "crates/mobamac-term" }
 gpui = { version = "=0.2.2", default-features = false, features = ["runtime_shaders"] }

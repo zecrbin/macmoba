@@ -105,6 +105,44 @@ impl server::Handler for Endpoint {
         Ok(())
     }
 
+    async fn pty_request(
+        &mut self,
+        id: ChannelId,
+        term: &str,
+        cols: u32,
+        rows: u32,
+        _: u32,
+        _: u32,
+        _: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> Result<()> {
+        ensure!(term == "xterm-256color" && cols > 0 && rows > 0);
+        session.channel_success(id)?;
+        Ok(())
+    }
+    async fn shell_request(&mut self, id: ChannelId, session: &mut Session) -> Result<()> {
+        session.channel_success(id)?;
+        Ok(())
+    }
+    async fn window_change_request(
+        &mut self,
+        id: ChannelId,
+        cols: u32,
+        rows: u32,
+        _: u32,
+        _: u32,
+        session: &mut Session,
+    ) -> Result<()> {
+        session.data(id, format!("resize {cols}x{rows}").into_bytes())?;
+        Ok(())
+    }
+    async fn data(&mut self, id: ChannelId, data: &[u8], session: &mut Session) -> Result<()> {
+        if data == b"ping" {
+            session.data(id, b"pong".to_vec())?;
+        }
+        Ok(())
+    }
+
     async fn subsystem_request(
         &mut self,
         id: ChannelId,
@@ -191,6 +229,8 @@ async fn two_bastions_sftp_roundtrip() -> Result<()> {
         let start = Instant::now();
         sftp.upload(path, &bytes[..]).await?;
         let up = start.elapsed();
+        let (_, entries) = sftp.list(".").await?;
+        assert!(entries.iter().any(|entry| entry.name == "sample.bin" && !entry.directory && entry.size == bytes.len() as u64));
         let start = Instant::now();
         let mut downloaded = Vec::new();
         sftp.download(path, &mut downloaded).await?;
@@ -202,6 +242,7 @@ async fn two_bastions_sftp_roundtrip() -> Result<()> {
         // SFTP v3 rename protects an existing destination and removes the failed staging upload.
         assert!(sftp.upload(path, &b"replacement"[..]).await.is_err());
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        assert_eq!(std::fs::read(dir.path().join("sample.bin"))?, bytes);
         Ok(())
     }).await?
 }
@@ -245,5 +286,93 @@ async fn isolated_agent_signature() -> Result<()> {
     hop.auth = Authentication::Agent { socket, identity };
     Connection::connect(&[hop]).await?;
     process.kill().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_tofu_password_shell_and_resize() -> Result<()> {
+    use mobamac_ssh::engine::{Auth, Command, Event, Target, start_with_trust_files};
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir()?;
+        let hop = endpoint(None, dir.path(), None).await?;
+        let known = dir.path().join("application");
+        let user = dir.path().join("user");
+        let (session, rx) = start_with_trust_files(
+            vec![Target {
+                host: hop.host,
+                user: hop.user,
+                port: hop.port,
+                auth: Auth::Password(String::new()),
+            }],
+            80,
+            24,
+            Some((user, known.clone())),
+        );
+        let mut echoed = false;
+        let mut resized = false;
+        while !(echoed && resized) {
+            match rx.recv().await? {
+                Event::Trust {
+                    fingerprint, reply, ..
+                } => {
+                    assert_eq!(
+                        fingerprint,
+                        hop.host_key
+                            .fingerprint(russh::keys::HashAlg::Sha256)
+                            .to_string()
+                    );
+                    reply.send(true).unwrap();
+                }
+                Event::Prompt { echo, reply, .. } => {
+                    assert!(!echo);
+                    reply.send("loopback".into()).unwrap();
+                }
+                Event::Connected => {
+                    session.send(Command::Input(b"ping".to_vec()));
+                    session.send(Command::Resize(91, 42));
+                }
+                Event::Output(data) => {
+                    echoed |= data == b"pong";
+                    resized |= data == b"resize 91x42";
+                }
+                Event::Disconnected(msg) | Event::Error(msg) => anyhow::bail!("{msg}"),
+                _ => (),
+            }
+        }
+        let saved = std::fs::read_to_string(known)?;
+        assert!(saved.contains(&format!("[127.0.0.1]:{}", hop.port)));
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_host_is_blocked_before_prompt() -> Result<()> {
+    use mobamac_ssh::engine::{Auth, Event, Target, start_with_trust_files};
+    let dir = tempfile::tempdir()?;
+    let hop = endpoint(None, dir.path(), None).await?;
+    let known = dir.path().join("app");
+    let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    std::fs::write(
+        &known,
+        format!(
+            "[127.0.0.1]:{} {}\n",
+            hop.port,
+            other.public_key().to_openssh()?
+        ),
+    )?;
+    let (_session, rx) = start_with_trust_files(
+        vec![Target {
+            host: hop.host,
+            user: hop.user,
+            port: hop.port,
+            auth: Auth::Interactive,
+        }],
+        80,
+        24,
+        Some((dir.path().join("user"), known)),
+    );
+    let event = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await??;
+    assert!(matches!(event,Event::Disconnected(msg) if msg.contains("指纹已变更")));
     Ok(())
 }

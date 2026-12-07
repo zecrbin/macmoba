@@ -4,8 +4,9 @@ mod pty;
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener},
-    grid::Dimensions,
-    index::{Column, Line},
+    grid::{Dimensions, Scroll},
+    index::{Column, Line, Point, Side},
+    selection::{Selection, SelectionType},
     term::{TermDamage, TermMode, cell::Flags, color::Colors},
     vte::ansi::{Color, NamedColor, Processor, Rgb},
 };
@@ -58,6 +59,7 @@ pub struct Terminal {
     term: Term<Responses>,
     parser: Processor,
     sniffer: OscSniffer,
+    repaint: bool,
     replies: Receiver<String>,
 }
 
@@ -67,6 +69,7 @@ impl Terminal {
         Self {
             term: Term::new(Default::default(), &Size { cols, rows }, Responses(tx)),
             parser: Processor::new(),
+            repaint: true,
             sniffer: OscSniffer::new(host),
             replies,
         }
@@ -85,6 +88,55 @@ impl Terminal {
     pub fn encode(&self, event: &InputEvent) -> Vec<u8> {
         encode(event, *self.term.mode())
     }
+    pub fn scroll(&mut self, lines: i32) {
+        self.term.scroll_display(Scroll::Delta(lines));
+    }
+
+    pub fn bottom(&mut self) {
+        self.term.scroll_display(Scroll::Bottom);
+    }
+
+    pub fn clear(&mut self) {
+        self.term.selection = None;
+        self.bottom();
+        use alacritty_terminal::vte::ansi::{ClearMode, Handler};
+        self.term.clear_screen(ClearMode::All);
+        self.term.clear_screen(ClearMode::Saved);
+        self.term.goto(0, 0);
+    }
+
+    fn point(&self, col: usize, row: usize) -> Point {
+        let grid = self.term.grid();
+        Point::new(
+            Line(row.min(grid.screen_lines() - 1) as i32 - grid.display_offset() as i32),
+            Column(col.min(grid.columns() - 1)),
+        )
+    }
+
+    pub fn start_selection(&mut self, col: usize, row: usize, clicks: usize) {
+        let kind = match clicks {
+            1 => SelectionType::Simple,
+            2 => SelectionType::Semantic,
+            _ => SelectionType::Lines,
+        };
+        self.term.selection = Some(Selection::new(kind, self.point(col, row), Side::Left));
+        self.repaint = true;
+    }
+
+    pub fn extend_selection(&mut self, col: usize, row: usize) {
+        let point = self.point(col, row);
+        if let Some(selection) = self.term.selection.as_mut() {
+            selection.update(point, Side::Right);
+            self.repaint = true;
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.term
+            .selection_to_string()
+            .filter(|text| !text.is_empty())
+    }
+
     pub fn frame(&mut self) -> Frame {
         if self
             .parser
@@ -95,16 +147,26 @@ impl Terminal {
             self.parser.stop_sync(&mut self.term);
         }
         let height = self.term.screen_lines();
-        let dirty: Vec<_> = match self.term.damage() {
-            TermDamage::Full => (0..height).collect(),
-            TermDamage::Partial(lines) => lines.map(|l| l.line).collect(),
+        let dirty: Vec<_> = if std::mem::take(&mut self.repaint) {
+            (0..height).collect()
+        } else {
+            match self.term.damage() {
+                TermDamage::Full => (0..height).collect(),
+                TermDamage::Partial(lines) => lines.map(|l| l.line).collect(),
+            }
         };
         self.term.reset_damage();
         let grid = self.term.grid();
+        let selected = self
+            .term
+            .selection
+            .as_ref()
+            .and_then(|s| s.to_range(&self.term));
         let rows = dirty
             .into_iter()
             .map(|row| {
-                let line = &grid[Line(row as i32)];
+                let y = Line(row as i32 - grid.display_offset() as i32);
+                let line = &grid[y];
                 let cells = (0..grid.columns())
                     .map(|col| {
                         let c = &line[Column(col)];
@@ -121,6 +183,10 @@ impl Terminal {
                         );
                         if c.flags.contains(Flags::INVERSE) {
                             std::mem::swap(&mut fg, &mut bg);
+                        }
+                        if selected.is_some_and(|s| s.contains(Point::new(y, Column(col)))) {
+                            bg = 0x365980;
+                            fg = 0xffffff;
                         }
                         Cell {
                             text,
@@ -145,7 +211,8 @@ impl Terminal {
                 .term
                 .mode()
                 .contains(TermMode::SHOW_CURSOR)
-                .then_some((p.column.0, p.line.0 as usize)),
+                .then_some((p.column.0, p.line.0 as usize + grid.display_offset()))
+                .filter(|(_, row)| *row < height),
         }
     }
 }

@@ -6,14 +6,15 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1"
+async-channel = "2"
+tempfile = "3"
 futures = "0.3"
 russh.workspace = true
 russh-sftp = { workspace = true, features = ["raw-string"] }
-tokio = { workspace = true, features = ["io-util", "net"] }
+tokio = { workspace = true, features = ["io-util","net","fs","rt-multi-thread","macros","process","sync","time"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 rand = "0.10"
 sha2 = "0.10"
-tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "time"] }

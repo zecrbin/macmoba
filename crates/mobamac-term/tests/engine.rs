@@ -105,3 +105,26 @@ fn large_parse_baseline() {
         mib as f64 / seconds
     );
 }
+
+#[test]
+fn selection_extracts_drag_word_and_line_from_scrollback() {
+    let mut t = Terminal::new(20, 2, "local");
+    t.feed("one 好\r\ntwo\r\nthree".as_bytes());
+    t.scroll(1);
+    t.start_selection(0, 0, 1);
+    t.extend_selection(2, 0);
+    assert_eq!(t.selected_text().as_deref(), Some("one"));
+    t.start_selection(1, 0, 2);
+    assert_eq!(t.selected_text().as_deref(), Some("one"));
+    t.start_selection(0, 0, 3);
+    assert_eq!(t.selected_text().unwrap().trim_end(), "one 好");
+    assert_eq!(t.frame().rows[0].1[0].text, "o");
+}
+
+#[test]
+fn terminal_cell_renders_truecolor_and_indexed_background() {
+    let mut t = Terminal::new(20, 2, "local");
+    t.feed(b"\x1b[38;2;17;34;51;48;5;196mA");
+    let cell = &t.frame().rows[0].1[0];
+    assert_eq!((cell.fg, cell.bg), (0x112233, 0xff0000));
+}

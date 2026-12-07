@@ -4161,9 +4161,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
+ "chrono",
  "gpui",
  "gpui-component",
+ "mobamac-ssh",
+ "mobamac-store",
  "mobamac-term",
+ "tokio",
 ]
 
 [[package]]
@@ -4171,6 +4175,7 @@ name = "mobamac-ssh"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel 2.5.0",
  "futures",
  "rand 0.10.4",
  "russh",
@@ -4179,6 +4184,21 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "mobamac-store"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "glob",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "shell-words",
+ "tempfile",
+ "zeroize",
 ]
 
 [[package]]

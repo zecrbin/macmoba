@@ -3,7 +3,7 @@ use crate::{
     surface::{CachedRow, TerminalSurface},
 };
 use gpui::{prelude::*, *};
-use mobamac_term::{Arrow, InputEvent, LocalPty, Terminal};
+use mobamac_term::{Arrow, CwdEvent, InputEvent, LocalPty, Terminal};
 use std::{
     collections::BTreeMap,
     io::Read,
@@ -13,7 +13,10 @@ use std::{
 
 pub struct Pane {
     pub focus: FocusHandle,
-    pub pty: LocalPty,
+    write: Box<dyn Fn(Vec<u8>)>,
+    resize: Box<dyn Fn(u16, u16)>,
+    pub area: Bounds<Pixels>,
+    wheel_remainder: f32,
     pub terminal: Arc<Mutex<Terminal>>,
     pub dimensions: (u16, u16),
     pub rows: BTreeMap<usize, CachedRow>,
@@ -29,12 +32,28 @@ impl Pane {
         #[cfg(not(test))]
         let pty = LocalPty::spawn(80, 24)?;
         let mut reader = pty.reader()?;
-        let host = std::process::Command::new("/bin/hostname").output()?;
-        let terminal = Arc::new(Mutex::new(Terminal::new(
-            80,
-            24,
-            String::from_utf8_lossy(&host.stdout).trim(),
-        )));
+        enum LocalCommand {
+            Write(Vec<u8>),
+            Resize(u16, u16),
+        }
+        let (commands, incoming) = std::sync::mpsc::channel();
+        let resizes = commands.clone();
+        let (errors, problems) = async_channel::bounded(1);
+        thread::Builder::new()
+            .name("mobamac-pty-input".into())
+            .spawn(move || {
+                let mut pty = pty;
+                for command in incoming {
+                    let result = match command {
+                        LocalCommand::Write(data) => pty.write(&data).map_err(anyhow::Error::from),
+                        LocalCommand::Resize(cols, rows) => pty.resize(cols, rows),
+                    };
+                    if let Err(error) = result {
+                        let _ = errors.try_send(error.to_string());
+                    }
+                }
+            })?;
+        let terminal = Arc::new(Mutex::new(Terminal::new(80, 24, "localhost")));
         let parser = terminal.clone();
         let (wake, updates) = async_channel::bounded(1);
         let worker = thread::Builder::new()
@@ -58,15 +77,26 @@ impl Pane {
             })?;
         Ok(cx.new(|cx| {
             cx.spawn(async move |entity, cx| {
+                while let Ok(message) = problems.recv().await {
+                    if entity
+                        .update(cx, |view: &mut Self, cx| {
+                            view.status = Some(message);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            cx.spawn(async move |entity, cx| {
                 while updates.recv().await.is_ok() {
                     if entity
                         .update(cx, |view: &mut Self, cx| {
                             let replies = view.terminal.lock().unwrap().drain_replies();
                             for response in replies {
-                                if let Err(error) = view.pty.write(response.as_bytes()) {
-                                    view.status = Some(error.to_string());
-                                    break;
-                                }
+                                (view.write)(response.into_bytes());
                             }
                             cx.notify();
                         })
@@ -86,25 +116,91 @@ impl Pane {
                 });
             })
             .detach();
-            Self {
-                focus: cx.focus_handle(),
-                pty,
+            Self::new(
                 terminal,
-                dimensions: (80, 24),
-                rows: BTreeMap::new(),
-                cursor: None,
-                composition: Composition::default(),
-                status: None,
-            }
+                move |data| {
+                    let _ = commands.send(LocalCommand::Write(data));
+                },
+                move |cols, rows| {
+                    let _ = resizes.send(LocalCommand::Resize(cols, rows));
+                },
+                cx,
+            )
         }))
     }
 
-    pub fn send(&mut self, event: InputEvent, cx: &mut Context<Self>) {
-        let bytes = self.terminal.lock().unwrap().encode(&event);
-        if let Err(e) = self.pty.write(&bytes) {
-            self.status = Some(e.to_string());
-            cx.notify();
+    fn new(
+        terminal: Arc<Mutex<Terminal>>,
+        write: impl Fn(Vec<u8>) + 'static,
+        resize: impl Fn(u16, u16) + 'static,
+        cx: &Context<Self>,
+    ) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            terminal,
+            write: Box::new(write),
+            resize: Box::new(resize),
+            area: Bounds::default(),
+            wheel_remainder: 0.,
+            dimensions: (80, 24),
+            rows: BTreeMap::new(),
+            cursor: None,
+            composition: Composition::default(),
+            status: None,
         }
+    }
+
+    pub fn open_remote(
+        host: &str,
+        write: impl Fn(Vec<u8>) + 'static,
+        resize: impl Fn(u16, u16) + 'static,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let terminal = Arc::new(Mutex::new(Terminal::new(80, 24, host)));
+        cx.new(|cx| Self::new(terminal, write, resize, cx))
+    }
+
+    pub fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> Option<String> {
+        let mut terminal = self.terminal.lock().unwrap();
+        let cwd = terminal
+            .feed(bytes)
+            .into_iter()
+            .rev()
+            .find_map(|e| match e {
+                CwdEvent::Directory(path) => {
+                    std::str::from_utf8(path.as_bytes()).ok().map(str::to_owned)
+                }
+                _ => None,
+            });
+        for reply in terminal.drain_replies() {
+            (self.write)(reply.into_bytes());
+        }
+        cx.notify();
+        cwd
+    }
+
+    pub fn resize_transport(&self, cols: u16, rows: u16) {
+        (self.resize)(cols, rows);
+    }
+
+    pub fn send(&mut self, event: InputEvent, cx: &mut Context<Self>) {
+        let mut terminal = self.terminal.lock().unwrap();
+        terminal.bottom();
+        (self.write)(terminal.encode(&event));
+        cx.notify();
+    }
+
+    fn copy(&self, cx: &mut App) -> bool {
+        if let Some(text) = self.terminal.lock().unwrap().selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cell(&self, position: Point<Pixels>) -> (usize, usize) {
+        crate::surface::cell_at(self.area, position)
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -113,6 +209,17 @@ impl Pane {
         }
         let k = &event.keystroke;
         let key = k.key.as_str();
+        if k.modifiers.platform && key == "c" {
+            self.copy(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if k.modifiers.platform && key == "k" {
+            self.terminal.lock().unwrap().clear();
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         let input = if k.modifiers.platform && key == "v" {
             cx.read_from_clipboard()
                 .and_then(|c| c.text())
@@ -151,12 +258,107 @@ impl Render for Pane {
             .track_focus(&self.focus)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|view, _, w, _| w.focus(&view.focus)),
+                cx.listener(|view, event: &MouseDownEvent, w, cx| {
+                    w.focus(&view.focus);
+                    let (col, row) = view.cell(event.position);
+                    view.terminal
+                        .lock()
+                        .unwrap()
+                        .start_selection(col, row, event.click_count);
+                    cx.notify();
+                }),
             )
+            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    let (col, row) = view.cell(event.position);
+                    view.terminal.lock().unwrap().extend_selection(col, row);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, _, w, cx| {
+                    w.focus(&view.focus);
+                    if !view.copy(cx)
+                        && let Some(text) = cx.read_from_clipboard().and_then(|clip| clip.text())
+                    {
+                        view.send(InputEvent::Paste(text), cx);
+                    }
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, _, cx| {
+                view.wheel_remainder +=
+                    f32::from(event.delta.pixel_delta(px(crate::surface::HEIGHT)).y)
+                        / crate::surface::HEIGHT;
+                let lines = view.wheel_remainder.trunc() as i32;
+                if lines != 0 {
+                    view.wheel_remainder -= lines as f32;
+                    view.terminal.lock().unwrap().scroll(lines);
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(Self::key))
             .when_some(self.status.clone(), |d, s| {
                 d.child(div().text_sm().child(s))
             })
             .child(TerminalSurface(cx.entity()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, Mutex, Pane, Terminal};
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, TestAppContext, VisualTestContext};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[gpui::test]
+    fn terminal_mouse_copy_and_paste_route_to_focused_transport(cx: &mut TestAppContext) {
+        let writes = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
+        let sink = writes.clone();
+        let (pane, cx) = cx.add_window_view(|window, cx| {
+            let mut pane = Pane::new(
+                Arc::new(Mutex::new(Terminal::new(80, 24, "host"))),
+                move |data| sink.borrow_mut().push(data),
+                |_, _| (),
+                cx,
+            );
+            window.focus(&pane.focus);
+            pane.feed(b"hello world\x1b[?2004h", cx);
+            pane
+        });
+        let cell = |col, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| crate::surface::cell_bounds(pane.read(cx).area, col, 0, 1).center())
+        };
+        let first = cell(0, cx);
+        let last = cell(4, cx);
+        cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(last, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
+        cx.simulate_keystrokes("cmd-c cmd-v ctrl-c");
+        assert_eq!(
+            writes.borrow().as_slice(),
+            &[b"\x1b[200~hello\x1b[201~".to_vec(), vec![3]]
+        );
+        let word = cell(7, cx);
+        cx.simulate_event(MouseDownEvent {
+            position: word,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_down(last, MouseButton::Right, Modifiers::default());
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            "world"
+        );
+        cx.simulate_keystrokes("cmd-k");
+        assert!(cx.update(|_, cx| {
+            pane.read(cx)
+                .rows
+                .values()
+                .all(|r| r.text().trim().is_empty())
+        }));
     }
 }

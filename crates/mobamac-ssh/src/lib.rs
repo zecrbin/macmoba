@@ -1,5 +1,8 @@
 //! Asynchronous SSH route with a separately authenticated transport for each hop.
+pub mod engine;
+mod metrics;
 pub mod transfer;
+mod trust;
 
 use anyhow::{Context, Result, ensure};
 use russh::{Channel, ChannelMsg, client, keys::PublicKey};
@@ -33,16 +36,27 @@ pub struct Hop {
     pub host_key: PublicKey,
 }
 
-struct HostVerifier(PublicKey);
+enum HostVerifier {
+    Pinned(PublicKey),
+    Known(trust::Verifier),
+}
 impl client::Handler for HostVerifier {
-    type Error = russh::Error;
+    type Error = anyhow::Error;
     async fn check_server_key(
         &mut self,
         key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(
-            matches!(key, russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } if self.0.key_data() == key.key_data()),
-        )
+        use russh::keys::PublicKeyOrCertificate::*;
+        match (self, key) {
+            (Self::Known(verifier), Certificate(cert)) => {
+                verifier.verify(&key.public_key(), Some(cert)).await
+            }
+            (Self::Known(verifier), PublicKey { key, .. }) => verifier.verify(key, None).await,
+            (Self::Pinned(expected), PublicKey { key, .. }) => {
+                Ok(expected.key_data() == key.key_data())
+            }
+            (Self::Pinned(_), Certificate(_)) => Ok(false),
+        }
     }
 }
 
@@ -58,7 +72,7 @@ impl Connection {
         let mut target = client::connect(
             config.clone(),
             (first.host.as_str(), first.port),
-            HostVerifier(first.host_key.clone()),
+            HostVerifier::Pinned(first.host_key.clone()),
         )
         .await?;
         authenticate(&mut target, first).await?;
@@ -71,7 +85,7 @@ impl Connection {
             target = client::connect_stream(
                 config.clone(),
                 channel.into_stream(),
-                HostVerifier(hop.host_key.clone()),
+                HostVerifier::Pinned(hop.host_key.clone()),
             )
             .await?;
             authenticate(&mut target, hop).await?;

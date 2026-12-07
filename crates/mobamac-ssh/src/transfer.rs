@@ -51,6 +51,14 @@ impl Transfer {
 
     /// Create a new remote file. Publish only after all writes and CLOSE succeed.
     pub async fn upload(&self, path: &[u8], source: impl AsyncRead + Unpin) -> Result<()> {
+        self.upload_progress(path, source, |_| ()).await
+    }
+    pub async fn upload_progress(
+        &self,
+        path: &[u8],
+        source: impl AsyncRead + Unpin,
+        progress: impl FnMut(u64),
+    ) -> Result<()> {
         let mut temp = path.to_vec();
         temp.extend_from_slice(format!(".{}.part", Uuid::new_v4()).as_bytes());
         let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
@@ -59,7 +67,7 @@ impl Transfer {
             .open(temp.clone(), flags, FileAttributes::default())
             .await?
             .handle;
-        let writes = self.write_chunks(&handle, source).await;
+        let writes = self.write_chunks(&handle, source, progress).await;
         let closed = self.raw.close(handle).await;
         let result = async {
             writes?;
@@ -81,6 +89,7 @@ impl Transfer {
         &self,
         handle: &SftpHandle,
         mut source: impl AsyncRead + Unpin,
+        mut progress: impl FnMut(u64),
     ) -> Result<()> {
         let mut outstanding = FuturesUnordered::new();
         let mut offset = 0;
@@ -93,6 +102,7 @@ impl Transfer {
             data.truncate(len);
             outstanding.push(self.raw.write(handle.clone(), offset, data));
             offset += len as u64;
+            progress(offset);
             if outstanding.len() == WINDOW {
                 outstanding.try_next().await?;
             }
@@ -102,12 +112,20 @@ impl Transfer {
     }
 
     pub async fn download(&self, path: &[u8], sink: impl AsyncWrite + Unpin) -> Result<()> {
+        self.download_progress(path, sink, |_, _| ()).await
+    }
+    pub async fn download_progress(
+        &self,
+        path: &[u8],
+        sink: impl AsyncWrite + Unpin,
+        progress: impl FnMut(u64, u64),
+    ) -> Result<()> {
         let handle = self
             .raw
             .open(path.to_vec(), OpenFlags::READ, FileAttributes::default())
             .await?
             .handle;
-        let result = self.read_chunks(&handle, sink).await;
+        let result = self.read_chunks(&handle, sink, progress).await;
         let closed = self.raw.close(handle).await;
         result?;
         closed?;
@@ -118,6 +136,7 @@ impl Transfer {
         &self,
         handle: &SftpHandle,
         mut sink: impl AsyncWrite + Unpin,
+        mut progress: impl FnMut(u64, u64),
     ) -> Result<()> {
         let size = self
             .raw
@@ -150,10 +169,85 @@ impl Transfer {
             })
             .buffered(WINDOW);
         futures::pin_mut!(chunks);
+        let mut done = 0;
         while let Some(bytes) = chunks.try_next().await? {
             sink.write_all(&bytes).await?;
+            done += bytes.len() as u64;
+            progress(done, size);
         }
         sink.flush().await?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub directory: bool,
+    pub size: u64,
+    pub mtime: u32,
+}
+
+impl Transfer {
+    pub async fn list(&self, path: &str) -> Result<(String, Vec<Entry>)> {
+        use russh_sftp::{client::error::Error, protocol::StatusCode};
+        let real = self
+            .raw
+            .realpath(path)
+            .await?
+            .files
+            .into_iter()
+            .next()
+            .context("unknown directory")?
+            .filename;
+        let real = std::str::from_utf8(real.as_bytes())?.to_owned();
+        let handle = self.raw.opendir(real.as_str()).await?.handle;
+        let result = async {
+            let mut entries = vec![];
+            loop {
+                match self.raw.readdir(handle.clone()).await {
+                    Ok(batch) => {
+                        ensure!(!batch.files.is_empty(), "empty SFTP readdir response");
+                        for file in batch.files {
+                            let name = std::str::from_utf8(file.filename.as_bytes())?;
+                            if name == "." || name == ".." {
+                                continue;
+                            }
+                            ensure!(!name.contains(['/', '\0']), "invalid remote filename");
+                            entries.push(Entry {
+                                name: name.into(),
+                                directory: file.attrs.file_type().is_dir(),
+                                size: file.attrs.size.unwrap_or(0),
+                                mtime: file.attrs.mtime.unwrap_or(0),
+                            });
+                        }
+                    }
+                    Err(Error::Status(s)) if s.status_code == StatusCode::Eof => break,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            entries.sort_by(|a, b| {
+                b.directory
+                    .cmp(&a.directory)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            Ok((real, entries))
+        }
+        .await;
+        self.raw.close(handle).await?;
+        result
+    }
+
+    pub async fn mkdir(&self, path: &str) -> Result<()> {
+        self.raw.mkdir(path, FileAttributes::default()).await?;
+        Ok(())
+    }
+    pub async fn delete(&self, path: &str, directory: bool) -> Result<()> {
+        if directory {
+            self.raw.rmdir(path).await?;
+        } else {
+            self.raw.remove(path).await?;
+        }
         Ok(())
     }
 }

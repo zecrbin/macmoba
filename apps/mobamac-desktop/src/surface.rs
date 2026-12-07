@@ -7,8 +7,16 @@ use std::{
 };
 
 const WIDTH: f32 = 8.5;
-const HEIGHT: f32 = 20.;
+pub const HEIGHT: f32 = 20.;
 const INSET: f32 = 6.;
+
+pub fn cell_at(area: Bounds<Pixels>, position: Point<Pixels>) -> (usize, usize) {
+    let delta = position - area.origin;
+    (
+        ((f32::from(delta.x) - INSET) / WIDTH) as usize,
+        ((f32::from(delta.y) - INSET) / HEIGHT) as usize,
+    )
+}
 
 pub fn cell_bounds(area: Bounds<Pixels>, col: usize, row: usize, count: usize) -> Bounds<Pixels> {
     Bounds::new(
@@ -159,13 +167,12 @@ impl Element for TerminalSurface {
             ((f32::from(bounds.size.height) - 2. * INSET) / HEIGHT).max(1.) as u16,
         );
         self.0.update(cx, |pane, _| {
+            pane.area = bounds;
             let mut terminal = pane.terminal.lock().unwrap();
             if dims != pane.dimensions {
                 pane.dimensions = dims;
                 terminal.resize(dims.0, dims.1);
-                if let Err(error) = pane.pty.resize(dims.0, dims.1) {
-                    pane.status = Some(error.to_string());
-                }
+                pane.resize_transport(dims.0, dims.1);
                 pane.rows.retain(|row, _| *row < dims.1 as usize);
             }
             let frame = terminal.frame();

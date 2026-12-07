@@ -1,153 +1,413 @@
+mod dialogs;
 mod ime;
+mod layout;
 mod pane;
+mod remote;
+mod sidebar;
 mod surface;
 
+use dialogs::Dialog;
 use gpui::{prelude::*, *};
+use gpui_component::Root;
+use layout::Layout;
+use mobamac_ssh::engine;
+use mobamac_store::{Session as Profile, Store};
 use pane::Pane;
+use std::collections::{HashMap, HashSet, VecDeque};
 
-actions!(mobamac, [ToggleSplit, Quit]);
-
+actions!(
+    mobamac,
+    [
+        NewTab,
+        ClosePane,
+        SplitRight,
+        SplitDown,
+        Search,
+        Quit,
+        First,
+        Second,
+        Third,
+        Fourth,
+        Fifth,
+        Sixth,
+        Seventh,
+        Eighth,
+        Ninth,
+        CancelDialog
+    ]
+);
+struct Tab {
+    layout: Layout,
+    focused: EntityId,
+}
+struct Slot {
+    pane: Entity<Pane>,
+    host: String,
+    remote: Option<remote::Remote>,
+    _focus: Subscription,
+}
 struct Workspace {
-    panes: Vec<Entity<Pane>>,
-    sessions: bool,
-    files: bool,
-    message: Option<String>,
+    tabs: Vec<Tab>,
+    selected: usize,
+    slots: HashMap<EntityId, Slot>,
+    store: Option<Store>,
+    profiles: Vec<Profile>,
+    profile_revision: u64,
+    collapsed: HashSet<String>,
+    message: String,
+    dialog: Option<Dialog>,
+    queued: VecDeque<dialogs::Request>,
+}
+fn row() -> Div {
+    div().flex().items_center().gap_1().text_xs()
+}
+fn button(
+    label: &'static str,
+    cx: &Context<Workspace>,
+    f: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(label)
+        .flex_shrink_0()
+        .cursor_pointer()
+        .rounded_sm()
+        .px_1()
+        .py(px(2.))
+        .hover(|d| d.bg(rgb(0x475663)))
+        .child(label)
+        .on_click(cx.listener(move |v, _, w, c| {
+            c.stop_propagation();
+            f(v, w, c);
+            c.notify()
+        }))
 }
 
 impl Workspace {
-    fn split(&mut self, _: &ToggleSplit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panes.len() == 2 {
-            self.panes.pop();
+    fn new(store: Option<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut v = Self {
+            tabs: vec![],
+            selected: 0,
+            slots: HashMap::new(),
+            profiles: vec![],
+            profile_revision: 0,
+            store,
+            collapsed: HashSet::new(),
+            message: String::new(),
+            dialog: None,
+            queued: VecDeque::new(),
+        };
+        v.reload(cx);
+        v.local(None, window, cx);
+        v
+    }
+    fn store_task<T: Send + 'static>(
+        &self,
+        c: &Context<Self>,
+        operation: impl FnOnce(Store) -> anyhow::Result<T> + Send + 'static,
+    ) -> Task<anyhow::Result<T>> {
+        let store = self.store.clone();
+        c.background_executor().spawn(async move {
+            operation(store.ok_or_else(|| anyhow::anyhow!("无法访问配置目录"))?)
+        })
+    }
+    fn reload(&mut self, c: &mut Context<Self>) {
+        self.profile_revision += 1;
+        let revision = self.profile_revision;
+        let task = self.store_task(c, |s| {
+            let mut profiles = s.list()?;
+            profiles.sort_by(|a, b| (&a.group, &a.name).cmp(&(&b.group, &b.name)));
+            Ok(profiles)
+        });
+        c.spawn(async move |weak, c| {
+            let result = task.await;
+            let _ = weak.update(c, |v, c| {
+                if v.profile_revision == revision {
+                    match result {
+                        Ok(profiles) => v.profiles = profiles,
+                        Err(e) => v.message = e.to_string(),
+                    }
+                    c.notify()
+                }
+            });
+        })
+        .detach();
+    }
+    fn update_profiles(
+        &self,
+        c: &mut Context<Self>,
+        operation: impl FnOnce(Store) -> anyhow::Result<String> + Send + 'static,
+    ) {
+        let task = self.store_task(c, operation);
+        c.spawn(async move |weak, c| {
+            let result = task.await;
+            let _ = weak.update(c, |v, c| {
+                match result {
+                    Ok(message) => {
+                        v.message = message;
+                        v.reload(c);
+                    }
+                    Err(e) => v.message = e.to_string(),
+                }
+                c.notify();
+            });
+        })
+        .detach();
+    }
+    fn active(&self) -> Option<EntityId> {
+        self.tabs.get(self.selected).map(|t| t.focused)
+    }
+    fn local(&mut self, axis: Option<Axis>, w: &mut Window, c: &mut Context<Self>) {
+        match Pane::open(c) {
+            Ok(p) => self.install(p, "Local zsh".into(), None, axis, w, c),
+            Err(e) => self.message = e.to_string(),
+        }
+    }
+    fn install(
+        &mut self,
+        p: Entity<Pane>,
+        host: String,
+        remote: Option<remote::Remote>,
+        axis: Option<Axis>,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let id = p.entity_id();
+        let focus = p.read(c).focus.clone();
+        let sub = c.on_focus(&focus, w, move |v, _, c| v.activate_pane(id, c));
+        self.monitor(false);
+        self.slots.insert(
+            id,
+            Slot {
+                pane: p,
+                host,
+                remote,
+                _focus: sub,
+            },
+        );
+        if let (Some(axis), Some(tab)) = (axis, self.tabs.get_mut(self.selected)) {
+            tab.layout.replace(
+                tab.focused,
+                Layout::Split {
+                    id,
+                    axis,
+                    left: Box::new(Layout::Leaf(tab.focused)),
+                    right: Box::new(Layout::Leaf(id)),
+                },
+            );
+            tab.focused = id;
         } else {
-            match Pane::open(cx) {
-                Ok(pane) => self.panes.push(pane),
-                Err(error) => self.message = Some(error.to_string()),
+            self.tabs.push(Tab {
+                layout: Layout::Leaf(id),
+                focused: id,
+            });
+            self.selected = self.tabs.len() - 1;
+        }
+        w.focus(&focus);
+        self.monitor(true);
+        c.notify();
+    }
+    fn monitor(&self, on: bool) {
+        if let Some(r) = self
+            .active()
+            .and_then(|id| self.slots.get(&id))
+            .and_then(|s| s.remote.as_ref())
+        {
+            r.session.send(engine::Command::Monitor(on));
+        }
+    }
+    fn activate_pane(&mut self, id: EntityId, c: &mut Context<Self>) {
+        if self.active() != Some(id) && self.slots.contains_key(&id) {
+            self.monitor(false);
+            self.tabs[self.selected].focused = id;
+            self.monitor(true);
+            c.notify()
+        }
+    }
+    fn select(&mut self, i: usize, w: &mut Window, c: &mut Context<Self>) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        self.monitor(false);
+        self.selected = i;
+        let id = self.tabs[i].focused;
+        w.focus(&self.slots[&id].pane.read(c).focus);
+        self.monitor(true);
+        c.notify();
+    }
+    fn close_pane(&mut self, id: EntityId, w: &mut Window, c: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.selected) else {
+            return;
+        };
+        if let Some(tree) = tab.layout.clone().remove(id) {
+            tab.layout = tree;
+            if tab.focused == id {
+                tab.focused = tab.layout.first()
+            }
+        } else {
+            self.tabs.remove(self.selected);
+        }
+        self.slots.remove(&id);
+        self.after_close(w, c)
+    }
+    fn close_tab(&mut self, index: usize, w: &mut Window, c: &mut Context<Self>) {
+        let tab = self.tabs.remove(index);
+        fn release(node: Layout, slots: &mut HashMap<EntityId, Slot>) {
+            match node {
+                Layout::Leaf(id) => {
+                    slots.remove(&id);
+                }
+                Layout::Split { left, right, .. } => {
+                    release(*left, slots);
+                    release(*right, slots);
+                }
             }
         }
-        if let Some(pane) = self.panes.last() {
-            window.focus(&pane.read(cx).focus);
+        release(tab.layout, &mut self.slots);
+        if index < self.selected {
+            self.selected -= 1
         }
-        cx.notify();
+        self.after_close(w, c)
     }
-
-    fn section(&self, sessions: bool, cx: &Context<Self>) -> impl IntoElement {
-        let (title, open, entry) = if sessions {
-            ("Sessions", self.sessions, "Local zsh")
+    fn after_close(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            w.remove_window()
         } else {
-            ("Files", self.files, "尚未连接远程目录")
-        };
-        div()
-            .when(open, |d| d.flex_1())
+            self.select(self.selected.min(self.tabs.len() - 1), w, c)
+        }
+    }
+}
+impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, c: &mut Context<Self>) -> impl IntoElement {
+        let mut base = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_size(px(12.))
+            .bg(rgb(0x151b20))
+            .text_color(rgb(0xe0e7ec));
+        base = base.on_action(c.listener(|v, _: &CancelDialog, w, c| v.dismiss(w, c)));
+        macro_rules! action {
+            ($a:ty,$f:expr) => {
+                base = base.on_action(c.listener(|v, _: &$a, w, c| {
+                    if v.dialog.is_some() {
+                        return;
+                    }
+                    ($f)(v, w, c);
+                    c.notify()
+                }));
+            };
+        }
+        action!(NewTab, |v: &mut Self, w, c| v.local(None, w, c));
+        action!(Search, |v: &mut Self, w, c| v.search(w, c));
+        action!(SplitRight, |v: &mut Self, w, c| v.local(
+            Some(Axis::Horizontal),
+            w,
+            c
+        ));
+        action!(SplitDown, |v: &mut Self, w, c| v.local(
+            Some(Axis::Vertical),
+            w,
+            c
+        ));
+        action!(
+            ClosePane,
+            |v: &mut Self, w, c| if let Some(id) = v.active() {
+                v.close_pane(id, w, c)
+            }
+        );
+        macro_rules! jump {($($a:ty=>$n:expr),*)=>{$(action!($a,|v:&mut Self,w,c|v.select($n,w,c));)*}}
+        jump!(First=>0,Second=>1,Third=>2,Fourth=>3,Fifth=>4,Sixth=>5,Seventh=>6,Eighth=>7,Ninth=>8);
+        let mut bar = row()
+            .id("tabs")
+            .overflow_x_scroll()
+            .pl(px(84.))
+            .h(px(36.))
+            .flex_shrink_0()
+            .bg(rgb(0x252e35))
+            .window_control_area(WindowControlArea::Drag);
+        for (i, t) in self.tabs.iter().enumerate() {
+            bar = bar.child(
+                row()
+                    .id(("tab", i))
+                    .px_2()
+                    .rounded_sm()
+                    .bg(rgb(if i == self.selected {
+                        0x40535b
+                    } else {
+                        0x2c373f
+                    }))
+                    .cursor_pointer()
+                    .child(self.slots[&t.focused].host.clone())
+                    .child(button("×", c, move |v, w, c| v.close_tab(i, w, c)))
+                    .on_click(c.listener(move |v, _, w, c| v.select(i, w, c))),
+            );
+        }
+        base.child(bar.child(button("+", c, |v, w, c| v.local(None, w, c))))
             .child(
                 div()
-                    .id(title)
-                    .cursor_pointer()
-                    .px_4()
-                    .py_2()
-                    .text_sm()
-                    .child(format!("{}  {title}", if open { "▾" } else { "▸" }))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if sessions {
-                            view.sessions = !view.sessions;
-                        } else {
-                            view.files = !view.files;
-                        }
-                        cx.notify();
-                    })),
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.sidebar(c))
+                    .child(
+                        div().flex_1().min_w_0().children(
+                            self.tabs
+                                .get(self.selected)
+                                .map(|t| t.layout.render(self, false, c)),
+                        ),
+                    ),
             )
-            .when(open, |d| {
+            .child(self.status_bar(c))
+            .when(self.dialog.is_some(), |d| {
                 d.child(
                     div()
-                        .px_6()
-                        .text_sm()
-                        .text_color(rgb(0xaab6c3))
-                        .child(entry),
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(rgba(0x060b1099))
+                        .child(self.render_dialog(c)),
                 )
             })
     }
 }
-
-impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x181d25))
-            .text_color(rgb(0xe1e7ed))
-            .on_action(cx.listener(Self::split))
-            .child(
-                div()
-                    .h(px(40.))
-                    .window_control_area(WindowControlArea::Drag)
-                    .flex()
-                    .items_center()
-                    .pl(px(84.))
-                    .bg(rgb(0x252d38))
-                    .child(
-                        div()
-                            .px_4()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(0x384653))
-                            .child("Local zsh"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(
-                        div()
-                            .w(px(240.))
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .child(self.section(true, cx))
-                            .child(self.section(false, cx)),
-                    )
-                    .children(self.panes.iter().cloned().map(|p| {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .border_l_1()
-                            .border_color(rgb(0x475365))
-                            .child(p)
-                    })),
-            )
-            .child(
-                div().px_3().py_1().text_xs().bg(rgb(0x252d38)).child(
-                    self.message
-                        .clone()
-                        .unwrap_or_else(|| "Local PTY   ·   UTF-8      ⌘D  分屏".into()),
-                ),
-            )
-    }
-}
-
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-d", ToggleSplit, None),
+        KeyBinding::new("cmd-t", NewTab, None),
+        KeyBinding::new("cmd-w", ClosePane, None),
+        KeyBinding::new("cmd-d", SplitRight, None),
+        KeyBinding::new("cmd-shift-d", SplitDown, None),
+        KeyBinding::new("cmd-o", Search, None),
+        KeyBinding::new("escape", CancelDialog, Some("MobaDialog")),
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-1", First, None),
+        KeyBinding::new("cmd-2", Second, None),
+        KeyBinding::new("cmd-3", Third, None),
+        KeyBinding::new("cmd-4", Fourth, None),
+        KeyBinding::new("cmd-5", Fifth, None),
+        KeyBinding::new("cmd-6", Sixth, None),
+        KeyBinding::new("cmd-7", Seventh, None),
+        KeyBinding::new("cmd-8", Eighth, None),
+        KeyBinding::new("cmd-9", Ninth, None),
     ]);
 }
-
 fn main() {
-    Application::new().run(|cx| {
+    let store = Store::open_default().ok();
+    Application::new().run(move |cx| {
         gpui_component::init(cx);
+        gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
         bind_keys(cx);
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit()
+        cx.on_action(|_: &Quit, c| c.quit());
+        cx.on_window_closed(|c| {
+            if c.windows().is_empty() {
+                c.quit()
             }
         })
         .detach();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(1120.), px(720.)),
+                size(px(1200.), px(760.)),
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
@@ -157,77 +417,13 @@ fn main() {
             }),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| {
-            let (panes, message) = match Pane::open(cx) {
-                Ok(pane) => {
-                    window.focus(&pane.read(cx).focus);
-                    (vec![pane], None)
-                }
-                Err(error) => (vec![], Some(error.to_string())),
-            };
-            cx.new(|_| Workspace {
-                panes,
-                sessions: true,
-                files: true,
-                message,
-            })
+        cx.open_window(options, move |w, c| {
+            let view = c.new(|c| Workspace::new(store, w, c));
+            c.new(|c| Root::new(view, w, c))
         })
         .expect("无法打开 MobaMac 窗口");
         cx.activate(true);
-    });
+    })
 }
-
 #[cfg(test)]
-mod tests {
-    use super::{Pane, Workspace, bind_keys};
-    use gpui::TestAppContext;
-    #[gpui::test]
-    fn split_routes_input_to_an_independent_shell(cx: &mut TestAppContext) {
-        use std::time::{Duration, Instant};
-
-        cx.update(bind_keys);
-        let (workspace, cx) = cx.add_window_view(|window, cx| {
-            let pane = Pane::open(cx).unwrap();
-            window.focus(&pane.read(cx).focus);
-            Workspace {
-                panes: vec![pane],
-                sessions: true,
-                files: true,
-                message: None,
-            }
-        });
-        cx.simulate_keystrokes("cmd-d");
-        let panes = cx.update(|_, cx| workspace.read(cx).panes.clone());
-        assert_eq!(panes.len(), 2);
-
-        // Zsh expands braces, so echoing back the command cannot satisfy the assertion.
-        cx.simulate_keystrokes("e c h o space m o b a m a c { 1 , 2 } enter");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            cx.run_until_parked();
-            let found = cx.update(|window, cx| {
-                window.refresh();
-                panes
-                    .iter()
-                    .map(|p| {
-                        p.read(cx)
-                            .rows
-                            .values()
-                            .any(|r| r.text().contains("mobamac1 mobamac2"))
-                    })
-                    .collect::<Vec<_>>()
-            });
-            assert!(!found[0], "output leaked into the first pane");
-            if found[1] {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "command output missing from shaped rows"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        cx.simulate_keystrokes("cmd-d");
-        assert_eq!(cx.update(|_, cx| workspace.read(cx).panes.len()), 1);
-    }
-}
+mod workspace_tests;

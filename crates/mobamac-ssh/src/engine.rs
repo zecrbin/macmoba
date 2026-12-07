@@ -74,6 +74,7 @@ pub enum Event {
 #[derive(Clone)]
 pub struct Session {
     commands: mpsc::UnboundedSender<Command>,
+    shell_cwd: watch::Sender<Option<super::cwd::Observation>>,
     _lifetime: Arc<Lifetime>,
 }
 struct Lifetime(tokio::task::AbortHandle);
@@ -85,6 +86,10 @@ impl Drop for Lifetime {
 impl Session {
     pub fn send(&self, cmd: Command) {
         let _ = self.commands.send(cmd);
+    }
+
+    pub fn observe_cwd(&self, path: String, observed: std::time::Instant) {
+        self.shell_cwd.send_replace(Some((path, observed)));
     }
 }
 static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
@@ -137,10 +142,11 @@ fn launch(
 ) -> (Session, Receiver<Event>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let (events, out) = async_channel::bounded(256);
+    let (shell_cwd, shell_cwd_updates) = watch::channel(None);
     let task = RUNTIME.spawn(async move {
         let result = async {
             let route = tokio::task::spawn_blocking(resolve).await??;
-            run(route, cols, rows, rx, &events, files).await
+            run(route, cols, rows, rx, &events, files, shell_cwd_updates).await
         }
         .await;
         let msg = result
@@ -152,6 +158,7 @@ fn launch(
     (
         Session {
             commands: tx,
+            shell_cwd,
             _lifetime: Arc::new(Lifetime(task.abort_handle())),
         },
         out,
@@ -333,6 +340,7 @@ async fn run(
     mut rx: mpsc::UnboundedReceiver<Command>,
     events: &Sender<Event>,
     files: Option<(PathBuf, PathBuf)>,
+    shell_cwd: watch::Receiver<Option<super::cwd::Observation>>,
 ) -> Result<()> {
     let connection = Arc::new(connect(route, events, files.context("missing home")?).await?);
     let mut ch = connection.channel().await?;
@@ -352,6 +360,7 @@ async fn run(
     workers.spawn(super::cwd::monitor(
         connection.clone(),
         deadlines,
+        shell_cwd,
         events.clone(),
     ));
     workers.spawn(monitor(connection, updates, events.clone()));
@@ -394,7 +403,7 @@ async fn monitor(conn: Arc<Connection>, mut enabled: watch::Receiver<bool>, even
             return;
         }
         let mut prev = None;
-        let mut tick = tokio::time::interval(Duration::from_secs(3));
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {

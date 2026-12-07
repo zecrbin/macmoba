@@ -102,7 +102,7 @@ fn size_text(bytes: u64) -> String {
     format!("{bytes} B")
 }
 
-fn utilization(label: String, percent: f64) -> Div {
+fn utilization(label: &remote::MetricLabel) -> Div {
     div()
         .flex_shrink_0()
         .px_2()
@@ -110,14 +110,8 @@ fn utilization(label: String, percent: f64) -> Div {
         .bg(rgb(0x242b36))
         .font_family("Menlo")
         .text_size(px(10.))
-        .text_color(rgb(if percent > 90. {
-            0xff7d71
-        } else if percent > 80. {
-            0xffb568
-        } else {
-            0xbdd0cb
-        }))
-        .child(label)
+        .text_color(rgb(label.color))
+        .child(label.text.clone())
 }
 
 impl Workspace {
@@ -733,20 +727,8 @@ impl Workspace {
                     .child(format!("{percent}%")),
             );
         }
-        if let Some(m) = &r.metrics {
-            let gib = 1024f64.powi(3);
-            let pct = 100. * m.mem_used as f64 / m.mem_total as f64;
-            bar = bar
-                .child(utilization(format!("CPU {:.0}%", m.cpu), m.cpu))
-                .child(utilization(
-                    format!(
-                        "MEM {:.1}/{:.1}G ({pct:.0}%)",
-                        m.mem_used as f64 / gib,
-                        m.mem_total as f64 / gib
-                    ),
-                    pct,
-                ))
-                .child(utilization(format!("DISK {:.0}%", m.disk), m.disk));
+        if let Some(labels) = &r.metrics {
+            bar = bar.children(labels.iter().map(utilization));
         }
         bar
     }

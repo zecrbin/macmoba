@@ -3,9 +3,10 @@ use anyhow::{Context as _, Result, ensure};
 use engine::{Auth, Command, Event, Target};
 use gpui_component::input::{InputEvent, InputState};
 use mobamac_store::Auth as StoredAuth;
-use std::path::{Path, PathBuf};
-
-use std::time::Instant;
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 #[derive(Default)]
 struct ShellDirectory {
@@ -30,6 +31,42 @@ impl ShellDirectory {
     }
 }
 
+#[derive(PartialEq)]
+pub(super) struct MetricLabel {
+    pub text: String,
+    pub color: u32,
+}
+
+impl MetricLabel {
+    fn new(text: String, percent: f64) -> Self {
+        let color = if percent > 90. {
+            0xff7d71
+        } else if percent > 80. {
+            0xffb568
+        } else {
+            0xbdd0cb
+        };
+        Self { text, color }
+    }
+}
+
+fn metric_labels(m: engine::Metrics) -> [MetricLabel; 3] {
+    const GIB: f64 = (1024 * 1024 * 1024) as f64;
+    let pct = 100. * m.mem_used as f64 / m.mem_total as f64;
+    [
+        MetricLabel::new(format!("CPU {:.0}%", m.cpu), m.cpu),
+        MetricLabel::new(
+            format!(
+                "MEM {:.1}/{:.1}G ({pct:.0}%)",
+                m.mem_used as f64 / GIB,
+                m.mem_total as f64 / GIB
+            ),
+            pct,
+        ),
+        MetricLabel::new(format!("DISK {:.0}%", m.disk), m.disk),
+    ]
+}
+
 pub struct Remote {
     pub path_input: Entity<InputState>,
     _path_subscription: Subscription,
@@ -38,7 +75,7 @@ pub struct Remote {
     pub session: engine::Session,
     pub path: String,
     pub entries: Vec<engine::Entry>,
-    pub metrics: Option<engine::Metrics>,
+    pub(super) metrics: Option<[MetricLabel; 3]>,
     pub follow: bool,
     pub loading: bool,
     pub files_error: Option<String>,
@@ -58,10 +95,17 @@ impl Remote {
         }
     }
 
-    fn observe_directory(&mut self, path: String, sampled: Option<Instant>) {
-        if self.directory.observe(path.clone(), sampled) && self.follow {
+    fn observe_directory(&mut self, path: String, sampled: Option<Instant>) -> bool {
+        let changed = self.directory.observe(path.clone(), sampled);
+        if sampled.is_none()
+            && let Some(observed) = self.directory.last_osc
+        {
+            self.session.observe_cwd(path.clone(), observed);
+        }
+        if changed && self.follow {
             self.session.send(Command::List(path));
         }
+        changed
     }
 }
 pub fn join(base: &str, name: &str) -> String {
@@ -265,7 +309,11 @@ impl Workspace {
                 }
                 return;
             }
-            Event::Cwd { path, sampled } => r.observe_directory(path, Some(sampled)),
+            Event::Cwd { path, sampled } => {
+                if !r.observe_directory(path, Some(sampled)) {
+                    return;
+                }
+            }
             Event::Listing(path) => {
                 r.requested_path = path;
                 r.loading = true;
@@ -315,7 +363,13 @@ impl Workspace {
                 r.path = path;
                 r.entries = entries;
             }
-            Event::Metrics(metrics) => r.metrics = metrics,
+            Event::Metrics(metrics) => {
+                let labels = metrics.map(metric_labels);
+                if labels == r.metrics {
+                    return;
+                }
+                r.metrics = labels;
+            }
             Event::Progress(percent) => {
                 r.progress = Some(percent);
                 r.status = format!("传输 {percent}%");
@@ -387,7 +441,10 @@ mod tests {
         AppContext, Context, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
         TestAppContext, VisualTestContext, Window, point, px, size,
     };
-    use std::{cell::RefCell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     const FILE: &str = "/work/report.txt";
     const DIRECTORY: &str = "/work/team's files";
@@ -564,6 +621,49 @@ mod tests {
         });
         assert!(cx.cx.did_prompt_for_new_path());
         cx.cx.simulate_new_path_selection(|_| None);
+    }
+
+    #[gpui::test]
+    fn idle_remote_events_notify_only_when_the_display_changes(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let notifications = Rc::new(Cell::new(0));
+        let (workspace, cx) = cx.add_window_view(|w, c| {
+            let count = notifications.clone();
+            c.observe_self(move |_, _| count.set(count.get() + 1))
+                .detach();
+            files_workspace(w, c, Rc::default())
+        });
+        let mut send = |event| {
+            let before = notifications.get();
+            cx.update(|w, cx| {
+                workspace.update(cx, |v, c| {
+                    v.remote_event(v.active().unwrap(), event, w, c);
+                });
+            });
+            notifications.get() - before
+        };
+        let cwd = || engine::Event::Cwd {
+            path: "/work".into(),
+            sampled: Instant::now(),
+        };
+        let metrics = |cpu, mem_used, disk_total| {
+            engine::Event::Metrics(Some(engine::Metrics {
+                cpu,
+                mem_used,
+                mem_total: 8 * 1024 * 1024 * 1024,
+                disk: 40.,
+                disk_total,
+            }))
+        };
+
+        assert_eq!(send(cwd()), 1);
+        assert_eq!(send(cwd()), 0);
+        let mem_used = 2 * 1024 * 1024 * 1024;
+        assert_eq!(send(metrics(79.9, mem_used, 100)), 1);
+        assert_eq!(send(metrics(80.0, mem_used + 1, 200)), 0);
+        assert_eq!(send(metrics(80.1, mem_used + 1, 200)), 1);
+        assert_eq!(send(engine::Event::Metrics(None)), 1);
+        assert_eq!(send(engine::Event::Metrics(None)), 0);
     }
 
     #[test]

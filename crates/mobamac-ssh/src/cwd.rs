@@ -7,6 +7,8 @@ use russh::ChannelMsg;
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
+pub(super) type Observation = (String, std::time::Instant);
+
 const PROBE: &str = r#"exec /bin/sh -c '
 [ -d /proc/self ] || exit 1
 export LC_ALL=C
@@ -57,8 +59,10 @@ async fn sample(conn: &Connection) -> Result<Option<String>> {
 pub(super) async fn monitor(
     conn: Arc<Connection>,
     mut schedule: watch::Receiver<Option<Instant>>,
+    shell_cwd: watch::Receiver<Option<Observation>>,
     events: Sender<Event>,
 ) {
+    let mut last_sent: Option<Observation> = None;
     loop {
         let Some(mut due) = *schedule.borrow_and_update() else {
             if schedule.changed().await.is_err() {
@@ -77,14 +81,34 @@ pub(super) async fn monitor(
             }
             let sampled = std::time::Instant::now();
             let value = tokio::time::timeout(Duration::from_secs(3), sample(&conn)).await;
+            // A newer shell report supersedes a previously sent probe, even if the UI rejected it.
+            let unchanged = |path: &str| {
+                let shell = shell_cwd.borrow();
+                shell
+                    .as_ref()
+                    .filter(|(_, observed)| {
+                        last_sent.as_ref().is_none_or(|(_, sent)| observed >= sent)
+                    })
+                    .or(last_sent.as_ref())
+                    .is_some_and(|(previous, _)| path == previous)
+            };
             if let Ok(Ok(Some(path))) = value
                 && matches!(schedule.has_changed(), Ok(false))
+                && !unchanged(&path)
             {
-                if events.send(Event::Cwd { path, sampled }).await.is_err() {
+                if events
+                    .send(Event::Cwd {
+                        path: path.clone(),
+                        sampled,
+                    })
+                    .await
+                    .is_err()
+                {
                     return;
                 }
+                last_sent = Some((path, sampled));
             }
-            due = Instant::now() + Duration::from_secs(3);
+            due = Instant::now() + Duration::from_secs(10);
         }
     }
 }

@@ -1,0 +1,218 @@
+mod osc;
+mod pty;
+
+use alacritty_terminal::{
+    Term,
+    event::{Event, EventListener},
+    grid::Dimensions,
+    index::{Column, Line},
+    term::{TermDamage, TermMode, cell::Flags, color::Colors},
+    vte::ansi::{Color, NamedColor, Processor, Rgb},
+};
+pub use mobamac_core::{Arrow, CwdEvent, InputEvent};
+pub use osc::OscSniffer;
+pub use pty::LocalPty;
+use std::sync::mpsc::{self, Receiver, Sender};
+
+struct Size {
+    cols: u16,
+    rows: u16,
+}
+impl Dimensions for Size {
+    fn columns(&self) -> usize {
+        self.cols.max(2).into()
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows.max(1).into()
+    }
+    fn total_lines(&self) -> usize {
+        self.screen_lines()
+    }
+}
+struct Responses(Sender<String>);
+impl EventListener for Responses {
+    fn send_event(&self, event: Event) {
+        if let Event::PtyWrite(text) = event {
+            let _ = self.0.send(text);
+        }
+    }
+}
+
+#[derive(Debug, Hash, Clone, PartialEq, Eq)]
+pub struct Cell {
+    pub text: String,
+    pub fg: u32,
+    pub bg: u32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub wide_spacer: bool,
+}
+pub struct Frame {
+    pub rows: Vec<(usize, Vec<Cell>)>,
+    /// (column, row) in the visible grid.
+    pub cursor: Option<(usize, usize)>,
+}
+
+pub struct Terminal {
+    term: Term<Responses>,
+    parser: Processor,
+    sniffer: OscSniffer,
+    replies: Receiver<String>,
+}
+
+impl Terminal {
+    pub fn new(cols: u16, rows: u16, host: &str) -> Self {
+        let (tx, replies) = mpsc::channel();
+        Self {
+            term: Term::new(Default::default(), &Size { cols, rows }, Responses(tx)),
+            parser: Processor::new(),
+            sniffer: OscSniffer::new(host),
+            replies,
+        }
+    }
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<CwdEvent> {
+        let events = self.sniffer.feed(bytes);
+        self.parser.advance(&mut self.term, bytes);
+        events
+    }
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.term.resize(Size { cols, rows });
+    }
+    pub fn drain_replies(&mut self) -> Vec<String> {
+        self.replies.try_iter().collect()
+    }
+    pub fn encode(&self, event: &InputEvent) -> Vec<u8> {
+        encode(event, *self.term.mode())
+    }
+    pub fn frame(&mut self) -> Frame {
+        if self
+            .parser
+            .sync_timeout()
+            .sync_timeout()
+            .is_some_and(|t| t <= std::time::Instant::now())
+        {
+            self.parser.stop_sync(&mut self.term);
+        }
+        let height = self.term.screen_lines();
+        let dirty: Vec<_> = match self.term.damage() {
+            TermDamage::Full => (0..height).collect(),
+            TermDamage::Partial(lines) => lines.map(|l| l.line).collect(),
+        };
+        self.term.reset_damage();
+        let grid = self.term.grid();
+        let rows = dirty
+            .into_iter()
+            .map(|row| {
+                let line = &grid[Line(row as i32)];
+                let cells = (0..grid.columns())
+                    .map(|col| {
+                        let c = &line[Column(col)];
+                        let mut text = c.c.to_string();
+                        if let Some(chars) = c.zerowidth() {
+                            text.extend(chars);
+                        }
+                        if c.flags.contains(Flags::HIDDEN) {
+                            text = " ".into();
+                        }
+                        let (mut fg, mut bg) = (
+                            color(c.fg, self.term.colors()),
+                            color(c.bg, self.term.colors()),
+                        );
+                        if c.flags.contains(Flags::INVERSE) {
+                            std::mem::swap(&mut fg, &mut bg);
+                        }
+                        Cell {
+                            text,
+                            fg,
+                            bg,
+                            bold: c.flags.contains(Flags::BOLD),
+                            italic: c.flags.contains(Flags::ITALIC),
+                            underline: c.flags.intersects(Flags::ALL_UNDERLINES),
+                            wide_spacer: c.flags.intersects(
+                                Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+                            ),
+                        }
+                    })
+                    .collect();
+                (row, cells)
+            })
+            .collect();
+        let p = grid.cursor.point;
+        Frame {
+            rows,
+            cursor: self
+                .term
+                .mode()
+                .contains(TermMode::SHOW_CURSOR)
+                .then_some((p.column.0, p.line.0 as usize)),
+        }
+    }
+}
+
+fn color(c: Color, colors: &Colors) -> u32 {
+    let rgb = |v: Rgb| u32::from_be_bytes([0, v.r, v.g, v.b]);
+    let index = match c {
+        Color::Spec(v) => return rgb(v),
+        Color::Named(v) => v as usize,
+        Color::Indexed(i) => i.into(),
+    };
+    if let Some(v) = colors[index] {
+        return rgb(v);
+    }
+    const ANSI: [u32; 16] = [
+        0x202329, 0xde625f, 0x86bb75, 0xd8b56d, 0x729eda, 0xbe89c9, 0x72c0bf, 0xd2d7df, 0x6e7888,
+        0xf68883, 0xa1d791, 0xefd48c, 0x92bdf9, 0xdba6e5, 0x99ddda, 0xf2f4f6,
+    ];
+    match index {
+        0..16 => ANSI[index],
+        16..232 => {
+            let i = index - 16;
+            let levels = [0, 95, 135, 175, 215, 255];
+            u32::from_be_bytes([0, levels[i / 36], levels[i / 6 % 6], levels[i % 6]])
+        }
+        232..256 => {
+            let v = (8 + (index - 232) * 10) as u8;
+            u32::from_be_bytes([0, v, v, v])
+        }
+        i if i == NamedColor::Background as usize => 0x171a20,
+        _ => 0xd2d7df,
+    }
+}
+
+pub fn encode(event: &InputEvent, mode: TermMode) -> Vec<u8> {
+    match event {
+        InputEvent::Arrow(dir) => vec![
+            0x1b,
+            if mode.contains(TermMode::APP_CURSOR) {
+                b'O'
+            } else {
+                b'['
+            },
+            match dir {
+                Arrow::Up => b'A',
+                Arrow::Down => b'B',
+                Arrow::Right => b'C',
+                Arrow::Left => b'D',
+            },
+        ],
+        InputEvent::Text(text) => text.as_bytes().to_vec(),
+        InputEvent::Paste(text) if mode.contains(TermMode::BRACKETED_PASTE) => {
+            let mut bytes = b"\x1b[200~".to_vec();
+            bytes.extend(text.bytes().filter(|b| *b != 0x1b));
+            bytes.extend(b"\x1b[201~");
+            bytes
+        }
+        InputEvent::Paste(text) => text.as_bytes().to_vec(),
+        InputEvent::Enter => vec![b'\r'],
+        InputEvent::Tab => vec![b'\t'],
+        InputEvent::Escape => vec![0x1b],
+        InputEvent::Backspace => vec![0x7f],
+        InputEvent::Ctrl('?') => vec![0x7f],
+        InputEvent::Ctrl(' ') => vec![0],
+        InputEvent::Ctrl(ch) if ('@'..='_').contains(&ch.to_ascii_uppercase()) => {
+            vec![ch.to_ascii_uppercase() as u8 & 31]
+        }
+        InputEvent::Ctrl(_) => Vec::new(),
+    }
+}

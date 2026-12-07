@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/mobamac-core", "crates/mobamac-term", "crates/mobamac-ssh", "apps/mobamac-desktop"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+mobamac-core = { path = "crates/mobamac-core" }
+mobamac-term = { path = "crates/mobamac-term" }
+gpui = { version = "=0.2.2", default-features = false, features = ["runtime_shaders"] }
+alacritty_terminal = "=0.26.0"
+portable-pty = "=0.9.0"
+russh = "=0.66.1"
+russh-sftp = "=4.0.0"
+tokio = "=1.54.1"

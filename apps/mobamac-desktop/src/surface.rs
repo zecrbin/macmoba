@@ -1,6 +1,6 @@
 use crate::pane::Pane;
 use gpui::{prelude::*, *};
-use mobamac_term::Cell;
+use mobamac_term::{Cell, Side};
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
@@ -10,12 +10,17 @@ const WIDTH: f32 = 8.5;
 pub const HEIGHT: f32 = 20.;
 const INSET: f32 = 6.;
 
-pub fn cell_at(area: Bounds<Pixels>, position: Point<Pixels>) -> (usize, usize) {
+pub fn cell_at(area: Bounds<Pixels>, position: Point<Pixels>) -> (usize, usize, Side) {
     let delta = position - area.origin;
-    (
-        ((f32::from(delta.x) - INSET) / WIDTH) as usize,
-        ((f32::from(delta.y) - INSET) / HEIGHT) as usize,
-    )
+    let x = (f32::from(delta.x) - INSET).max(0.);
+    let col = (x / WIDTH) as usize;
+    let row = ((f32::from(delta.y) - INSET) / HEIGHT) as usize;
+    let side = if x - col as f32 * WIDTH >= WIDTH / 2. {
+        Side::Right
+    } else {
+        Side::Left
+    };
+    (col, row, side)
 }
 
 pub fn cell_bounds(area: Bounds<Pixels>, col: usize, row: usize, count: usize) -> Bounds<Pixels> {

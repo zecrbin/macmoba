@@ -1,4 +1,4 @@
-use mobamac_term::{Arrow, CwdEvent, InputEvent, LocalPty, OscSniffer, Terminal};
+use mobamac_term::{Arrow, CwdEvent, InputEvent, LocalPty, OscSniffer, Side, Terminal};
 use std::{
     io::Read,
     sync::mpsc,
@@ -111,12 +111,12 @@ fn selection_extracts_drag_word_and_line_from_scrollback() {
     let mut t = Terminal::new(20, 2, "local");
     t.feed("one 好\r\ntwo\r\nthree".as_bytes());
     t.scroll(1);
-    t.start_selection(0, 0, 1);
-    t.extend_selection(2, 0);
+    t.start_selection(0, 0, Side::Left, 1);
+    t.extend_selection(2, 0, Side::Right);
     assert_eq!(t.selected_text().as_deref(), Some("one"));
-    t.start_selection(1, 0, 2);
+    t.start_selection(1, 0, Side::Right, 2);
     assert_eq!(t.selected_text().as_deref(), Some("one"));
-    t.start_selection(0, 0, 3);
+    t.start_selection(0, 0, Side::Right, 3);
     assert_eq!(t.selected_text().unwrap().trim_end(), "one 好");
     assert_eq!(t.frame().rows[0].1[0].text, "o");
 }

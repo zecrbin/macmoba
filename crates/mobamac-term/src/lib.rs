@@ -1,11 +1,12 @@
 mod osc;
 mod pty;
 
+pub use alacritty_terminal::index::Side;
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener},
     grid::{Dimensions, Scroll},
-    index::{Column, Line, Point, Side},
+    index::{Column, Line, Point},
     selection::{Selection, SelectionType},
     term::{TermDamage, TermMode, cell::Flags, color::Colors},
     vte::ansi::{Color, NamedColor, Processor, Rgb},
@@ -105,28 +106,36 @@ impl Terminal {
         self.term.goto(0, 0);
     }
 
-    fn point(&self, col: usize, row: usize) -> Point {
+    fn selection_endpoint(&self, col: usize, row: usize, side: Side) -> (Point, Side) {
         let grid = self.term.grid();
-        Point::new(
+        let columns = grid.columns();
+        let (col, side) = if col >= columns {
+            (columns - 1, Side::Right)
+        } else {
+            (col, side)
+        };
+        let point = Point::new(
             Line(row.min(grid.screen_lines() - 1) as i32 - grid.display_offset() as i32),
-            Column(col.min(grid.columns() - 1)),
-        )
+            Column(col),
+        );
+        (point, side)
     }
 
-    pub fn start_selection(&mut self, col: usize, row: usize, clicks: usize) {
+    pub fn start_selection(&mut self, col: usize, row: usize, side: Side, clicks: usize) {
         let kind = match clicks {
             1 => SelectionType::Simple,
             2 => SelectionType::Semantic,
             _ => SelectionType::Lines,
         };
-        self.term.selection = Some(Selection::new(kind, self.point(col, row), Side::Left));
+        let (point, side) = self.selection_endpoint(col, row, side);
+        self.term.selection = Some(Selection::new(kind, point, side));
         self.repaint = true;
     }
 
-    pub fn extend_selection(&mut self, col: usize, row: usize) {
-        let point = self.point(col, row);
+    pub fn extend_selection(&mut self, col: usize, row: usize, side: Side) {
+        let (point, side) = self.selection_endpoint(col, row, side);
         if let Some(selection) = self.term.selection.as_mut() {
-            selection.update(point, Side::Right);
+            selection.update(point, side);
             self.repaint = true;
         }
     }
@@ -282,5 +291,35 @@ pub fn encode(event: &InputEvent, mode: TermMode) -> Vec<u8> {
             vec![ch.to_ascii_uppercase() as u8 & 31]
         }
         InputEvent::Ctrl(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Side, Terminal};
+
+    #[test]
+    fn reverse_selection_includes_first_cell_when_ending_on_its_left() {
+        let mut terminal = Terminal::new(8, 1, "local");
+        terminal.feed(b"(hello)");
+        terminal.start_selection(6, 0, Side::Right, 1);
+        terminal.extend_selection(0, 0, Side::Left);
+        assert_eq!(terminal.selected_text().as_deref(), Some("(hello)"));
+
+        terminal.extend_selection(0, 0, Side::Right);
+        assert_eq!(terminal.selected_text().as_deref(), Some("hello)"));
+    }
+
+    #[test]
+    fn multiline_selection_clamps_past_the_right_edge_in_both_directions() {
+        let mut terminal = Terminal::new(5, 2, "local");
+        terminal.feed(b"(abc)\r\n(def)");
+        terminal.start_selection(0, 0, Side::Left, 1);
+        terminal.extend_selection(5, 1, Side::Left);
+        assert_eq!(terminal.selected_text().as_deref(), Some("(abc)\n(def)"));
+
+        terminal.start_selection(5, 1, Side::Left, 1);
+        terminal.extend_selection(0, 0, Side::Left);
+        assert_eq!(terminal.selected_text().as_deref(), Some("(abc)\n(def)"));
     }
 }

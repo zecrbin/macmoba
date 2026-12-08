@@ -1,6 +1,6 @@
 use crate::{
     ime::Composition,
-    surface::{CachedRow, TerminalSurface},
+    surface::{CachedRow, TerminalSurface, cell_at},
 };
 use gpui::{prelude::*, *};
 use mobamac_term::{Arrow, CwdEvent, InputEvent, LocalPty, Terminal};
@@ -199,10 +199,6 @@ impl Pane {
         }
     }
 
-    fn cell(&self, position: Point<Pixels>) -> (usize, usize) {
-        crate::surface::cell_at(self.area, position)
-    }
-
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.composition.text.is_empty() {
             return;
@@ -269,18 +265,23 @@ impl Render for Pane {
                 MouseButton::Left,
                 cx.listener(|view, event: &MouseDownEvent, w, cx| {
                     w.focus(&view.focus);
-                    let (col, row) = view.cell(event.position);
-                    view.terminal
-                        .lock()
-                        .unwrap()
-                        .start_selection(col, row, event.click_count);
+                    let (col, row, side) = cell_at(view.area, event.position);
+                    view.terminal.lock().unwrap().start_selection(
+                        col,
+                        row,
+                        side,
+                        event.click_count,
+                    );
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
-                    let (col, row) = view.cell(event.position);
-                    view.terminal.lock().unwrap().extend_selection(col, row);
+                    let (col, row, side) = cell_at(view.area, event.position);
+                    view.terminal
+                        .lock()
+                        .unwrap()
+                        .extend_selection(col, row, side);
                     cx.notify();
                 }
             }))
@@ -369,6 +370,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn reverse_drag_includes_first_cell_at_left_half_and_inset(cx: &mut TestAppContext) {
+        let terminal = Arc::new(Mutex::new(Terminal::new(80, 24, "host")));
+        let (pane, cx) = cx.add_window_view(|_, cx| {
+            let mut pane = Pane::new(terminal.clone(), |_| (), |_, _| (), cx);
+            pane.feed(b"(hello)", cx);
+            pane
+        });
+        let (first, last) = cx.update(|_, cx| {
+            let area = pane.read(cx).area;
+            (
+                crate::surface::cell_bounds(area, 0, 0, 1),
+                crate::surface::cell_bounds(area, 6, 0, 1),
+            )
+        });
+        let start = last.center() + gpui::point(last.size.width / 4., gpui::px(0.));
+        for (target, x) in [
+            (
+                "first cell's left half",
+                first.origin.x + first.size.width / 4.,
+            ),
+            ("first cell's left edge", first.origin.x),
+            ("left inset", first.origin.x - gpui::px(2.)),
+        ] {
+            let end = gpui::point(x, first.center().y);
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+            assert_eq!(
+                terminal.lock().unwrap().selected_text().as_deref(),
+                Some("(hello)"),
+                "{target}"
+            );
+        }
+    }
+
+    #[gpui::test]
     fn terminal_mouse_copy_and_paste_route_to_focused_transport(cx: &mut TestAppContext) {
         let writes = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
         let sink = writes.clone();
@@ -384,10 +421,11 @@ mod tests {
             pane
         });
         let cell = |col, cx: &mut VisualTestContext| {
-            cx.update(|_, cx| crate::surface::cell_bounds(pane.read(cx).area, col, 0, 1).center())
+            cx.update(|_, cx| crate::surface::cell_bounds(pane.read(cx).area, col, 0, 1))
         };
         let first = cell(0, cx);
-        let last = cell(4, cx);
+        let first = first.center() - gpui::point(first.size.width / 4., gpui::px(0.));
+        let last = cell(4, cx).center();
         cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_move(last, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
@@ -396,7 +434,7 @@ mod tests {
             writes.borrow().as_slice(),
             &[b"\x1b[200~hello\x1b[201~".to_vec(), vec![3]]
         );
-        let word = cell(7, cx);
+        let word = cell(7, cx).center();
         cx.simulate_event(MouseDownEvent {
             position: word,
             button: MouseButton::Left,

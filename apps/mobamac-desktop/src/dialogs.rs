@@ -35,6 +35,7 @@ struct Field {
     _subscription: Subscription,
 }
 pub(super) struct Dialog {
+    pub(super) opened: Instant,
     title: String,
     kind: Kind,
     fields: Vec<Field>,
@@ -44,6 +45,7 @@ pub(super) struct Dialog {
 impl Dialog {
     fn new(title: impl Into<String>, kind: Kind) -> Self {
         Self {
+            opened: Instant::now(),
             title: title.into(),
             kind,
             fields: vec![],
@@ -220,6 +222,7 @@ impl Workspace {
                             }
                             match result {
                                 Ok(()) => {
+                                    v.announce("会话已保存".into(), c);
                                     v.reload(c);
                                     v.dismiss(w, c);
                                 }
@@ -276,9 +279,13 @@ impl Workspace {
         }
         self.dismiss(w, c);
     }
-    pub(super) fn render_dialog(&self, c: &Context<Self>) -> impl IntoElement {
+    pub(super) fn render_dialog(&self, w: &Window, c: &Context<Self>) -> impl IntoElement {
         let d = self.dialog.as_ref().unwrap();
+        let progress = entrance(d.opened, 160, w);
         let mut panel = div()
+            .relative()
+            .top(px(5. * (1. - progress)))
+            .opacity(progress)
             .id("dialog-scroll")
             .overflow_y_scroll()
             .w(px(480.))

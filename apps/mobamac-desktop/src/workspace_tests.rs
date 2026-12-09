@@ -49,8 +49,11 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        let closing = panes[1].downgrade();
+        drop(panes);
         cx.simulate_keystrokes("cmd-w");
         assert_eq!(cx.update(|_, cx| workspace.read(cx).slots.len()), 1);
+        assert!(closing.upgrade().is_none(), "closed pane still retained");
     }
 }
 #[gpui::test]

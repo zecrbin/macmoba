@@ -20,6 +20,7 @@ struct FileTarget {
 }
 
 pub(super) struct FileMenu {
+    opened: Instant,
     target: FileTarget,
     position: Point<Pixels>,
     focus: FocusHandle,
@@ -112,6 +113,29 @@ fn utilization(label: &remote::MetricLabel) -> Div {
         .text_size(px(10.))
         .text_color(rgb(label.color))
         .child(label.text.clone())
+}
+
+// Keep large remote directories out of the cursor and toast render paths.
+pub(super) struct Sidebar {
+    workspace: WeakEntity<Workspace>,
+    _changes: Subscription,
+}
+
+impl Sidebar {
+    pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
+        Self {
+            workspace: workspace.downgrade(),
+            _changes: cx.observe(&workspace, |_, _, cx| cx.notify()),
+        }
+    }
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.workspace
+            .update(cx, |workspace, cx| workspace.sidebar(cx).h_full())
+            .unwrap_or_else(|_| div())
+    }
 }
 
 impl Workspace {
@@ -311,6 +335,9 @@ impl Workspace {
                 .truncate()
                 .child(format!("FILES · {}", r.profile.host)),
         );
+        if r.files_busy() {
+            heading = heading.child(chrome::SpinnerIcon::new("files-heading-spinner"));
+        }
         if r.connected {
             heading = heading.child(icon_button("↻", "刷新目录", c, move |v, _, _| {
                 v.list_path(id, base.clone())
@@ -375,7 +402,9 @@ impl Workspace {
             .child(div().w(px(FILE_SIZE_WIDTH)).flex_shrink_0().child("大小"));
         let area = area.child(nav).child(actions).child(cols);
         if r.loading {
-            return area.child(centered("加载中..."));
+            return area.child(
+                centered("加载中...").child(chrome::SpinnerIcon::new("files-list-spinner")),
+            );
         }
         if let Some(error) = &r.files_error {
             let retry = r.requested_path.clone();
@@ -514,6 +543,7 @@ impl Workspace {
                     let previous_focus = w.focused(c);
                     w.focus(&focus);
                     v.file_menu = Some(FileMenu {
+                        opened: Instant::now(),
                         target: target.clone(),
                         position: e.position,
                         focus,
@@ -562,7 +592,11 @@ impl Workspace {
         let copy_path = target.path.clone();
         let cd = target.clone();
         let delete = target.clone();
+        let progress = entrance(menu.opened, 120, w);
         let menu_element = div()
+            .relative()
+            .top(px(3. * (1. - progress)))
+            .opacity(progress)
             .id("files-context-menu")
             .debug_selector(|| "files-context-menu".into())
             .w(px(164.))
@@ -595,8 +629,9 @@ impl Workspace {
                 "复制远端路径",
                 false,
                 c,
-                move |_, _, c| {
+                move |v, _, c| {
                     c.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                    v.announce("已复制远端路径".into(), c);
                 },
             ))
             .when(target.directory, |d| {
@@ -684,13 +719,11 @@ impl Workspace {
             );
         };
         bar = bar
-            .child(dot(if r.connected {
-                GREEN
-            } else if r.disconnected {
-                RED
-            } else {
-                GOLD
-            }))
+            .when_else(
+                r.connecting() || r.files_busy(),
+                |bar| bar.child(chrome::SpinnerIcon::new("status-spinner")),
+                |bar| bar.child(dot(if r.connected { GREEN } else { RED })),
+            )
             .child(r.profile.host.clone())
             .child(
                 div()
@@ -698,7 +731,11 @@ impl Workspace {
                     .min_w_0()
                     .truncate()
                     .text_color(rgb(MUTED))
-                    .child(if !self.message.is_empty() {
+                    .child(if r.loading {
+                        format!("加载目录 {}", r.requested_path)
+                    } else if r.connecting() || r.files_busy() {
+                        r.status.clone()
+                    } else if !self.message.is_empty() {
                         self.message.clone()
                     } else {
                         format!("{}  {}", r.status, r.path)

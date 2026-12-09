@@ -1,3 +1,5 @@
+mod chrome;
+mod cursor;
 mod dialogs;
 mod ime;
 mod layout;
@@ -5,7 +7,10 @@ mod pane;
 mod remote;
 mod sidebar;
 mod surface;
+mod toast;
+mod viewport;
 
+use chrome::{Transition, entrance, tint};
 use dialogs::Dialog;
 use gpui::{prelude::*, *};
 use gpui_component::Root;
@@ -14,6 +19,7 @@ use mobamac_ssh::engine;
 use mobamac_store::{Session as Profile, Store};
 use pane::Pane;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Instant;
 
 actions!(
     mobamac,
@@ -39,14 +45,19 @@ actions!(
     ]
 );
 struct Tab {
+    opened: Instant,
+    highlight: Transition,
     layout: Layout,
     focused: EntityId,
 }
 struct Slot {
+    highlight: Transition,
     pane: Entity<Pane>,
     host: String,
     remote: Option<remote::Remote>,
     _focus: Subscription,
+    _copy: Subscription,
+    remote_events: Option<Task<()>>,
 }
 struct Workspace {
     tabs: Vec<Tab>,
@@ -57,8 +68,11 @@ struct Workspace {
     profile_revision: u64,
     collapsed: HashSet<String>,
     sidebar_visible: bool,
+    sidebar_view: Entity<sidebar::Sidebar>,
+    sidebar_slide: Transition,
     sessions_folded: bool,
     message: String,
+    toast: Entity<toast::Toast>,
     dialog: Option<Dialog>,
     file_menu: Option<sidebar::FileMenu>,
     queued: VecDeque<dialogs::Request>,
@@ -92,6 +106,8 @@ fn button(
 
 impl Workspace {
     fn new(store: Option<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let workspace = cx.entity();
+        let sidebar_view = cx.new(|c| sidebar::Sidebar::new(workspace, c));
         let mut v = Self {
             tabs: vec![],
             selected: 0,
@@ -101,8 +117,11 @@ impl Workspace {
             store,
             collapsed: HashSet::new(),
             sidebar_visible: true,
+            sidebar_view,
+            sidebar_slide: Transition::settled(true),
             sessions_folded: false,
             message: String::new(),
+            toast: cx.new(|cx| toast::Toast::new(window, cx)),
             dialog: None,
             file_menu: None,
             queued: VecDeque::new(),
@@ -135,7 +154,7 @@ impl Workspace {
                 if v.profile_revision == revision {
                     match result {
                         Ok(profiles) => v.profiles = profiles,
-                        Err(e) => v.message = e.to_string(),
+                        Err(e) => v.announce(e.to_string(), c),
                     }
                     c.notify()
                 }
@@ -154,23 +173,29 @@ impl Workspace {
             let _ = weak.update(c, |v, c| {
                 match result {
                     Ok(message) => {
-                        v.message = message;
+                        v.announce(message, c);
                         v.reload(c);
                     }
-                    Err(e) => v.message = e.to_string(),
+                    Err(e) => v.announce(e.to_string(), c),
                 }
                 c.notify();
             });
         })
         .detach();
     }
+    fn announce(&mut self, message: String, c: &mut Context<Self>) {
+        self.message.clone_from(&message);
+        self.toast.update(c, |toast, c| toast.show(message, c));
+        c.notify();
+    }
+
     fn active(&self) -> Option<EntityId> {
         self.tabs.get(self.selected).map(|t| t.focused)
     }
     fn local(&mut self, axis: Option<Axis>, w: &mut Window, c: &mut Context<Self>) {
         match Pane::open(c) {
             Ok(p) => self.install(p, "Local zsh".into(), None, axis, w, c),
-            Err(e) => self.message = e.to_string(),
+            Err(e) => self.announce(e.to_string(), c),
         }
     }
     fn install(
@@ -185,14 +210,20 @@ impl Workspace {
         let id = p.entity_id();
         let focus = p.read(c).focus.clone();
         let sub = c.on_focus(&focus, w, move |v, _, c| v.activate_pane(id, c));
+        let copied = c.subscribe(&p, |v, _, _: &pane::Copied, c| {
+            v.announce("已复制".into(), c)
+        });
         self.monitor(false);
         self.slots.insert(
             id,
             Slot {
+                highlight: Transition::settled(false),
                 pane: p,
                 host,
                 remote,
                 _focus: sub,
+                _copy: copied,
+                remote_events: None,
             },
         );
         if let (Some(axis), Some(tab)) = (axis, self.tabs.get_mut(self.selected)) {
@@ -208,6 +239,8 @@ impl Workspace {
             tab.focused = id;
         } else {
             self.tabs.push(Tab {
+                opened: Instant::now(),
+                highlight: Transition::settled(false),
                 layout: Layout::Leaf(id),
                 focused: id,
             });
@@ -398,9 +431,20 @@ impl Render for Workspace {
             .bg(rgb(0x1b2028))
             .window_control_area(WindowControlArea::Drag)
             .child(button("◧", c, |v, _, _| {
-                v.sidebar_visible = !v.sidebar_visible
+                v.sidebar_visible = !v.sidebar_visible;
+                v.sidebar_slide.set(v.sidebar_visible);
             }));
+        let focused = self.active();
+        for (id, slot) in &mut self.slots {
+            slot.highlight.set(Some(*id) == focused);
+        }
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            t.highlight.set(i == self.selected);
+        }
+        let sidebar = self.sidebar_slide.value(w);
         for (i, t) in self.tabs.iter().enumerate() {
+            let highlight = t.highlight.value(w);
+            let entry = entrance(t.opened, 160, w);
             bar = bar.child(
                 row()
                     .id(("tab", i))
@@ -408,24 +452,27 @@ impl Render for Workspace {
                     .h(px(31.))
                     .rounded_t_md()
                     .border_t_2()
-                    .border_color(rgb(if i == self.selected {
-                        0x3b82f6
-                    } else {
-                        0x232a34
-                    }))
-                    .bg(rgb(if i == self.selected {
-                        0x2a3240
-                    } else {
-                        0x222832
-                    }))
+                    .border_color(tint(0x232a34, 0x3b82f6, highlight))
+                    .bg(tint(0x222832, 0x2a3240, highlight))
+                    .relative()
+                    .top(px(3. * (1. - entry)))
+                    .opacity(entry)
                     .cursor_pointer()
-                    .child(div().size(px(6.)).rounded_full().bg(rgb(
-                        if self.remote(t.focused).is_some_and(|r| r.disconnected) {
-                            0xee796e
-                        } else {
-                            0x78bc96
+                    .when_else(
+                        t.layout.any_pane(&|id| {
+                            self.remote(id).is_some_and(remote::Remote::connecting)
+                        }),
+                        |tab| tab.child(chrome::SpinnerIcon::new("tab-spinner")),
+                        |tab| {
+                            tab.child(div().size(px(6.)).rounded_full().bg(rgb(
+                                if self.remote(t.focused).is_some_and(|r| r.disconnected) {
+                                    0xee796e
+                                } else {
+                                    0x78bc96
+                                },
+                            )))
                         },
-                    )))
+                    )
                     .child(self.slots[&t.focused].host.clone())
                     .child(button("×", c, move |v, w, c| v.close_tab(i, w, c)))
                     .on_click(c.listener(move |v, _, w, c| v.select(i, w, c))),
@@ -438,25 +485,48 @@ impl Render for Workspace {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .when(self.sidebar_visible, |d| d.child(self.sidebar(c)))
+                    .when(sidebar > 0., |d| {
+                        d.child(
+                            div()
+                                .w(px(280. * sidebar))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w(px(280.))
+                                        .h_full()
+                                        .child(
+                                            AnyView::from(self.sidebar_view.clone())
+                                                .cached(StyleRefinement::default().size_full()),
+                                        )
+                                        .relative()
+                                        .left(px(-8. * (1. - sidebar)))
+                                        .opacity(sidebar),
+                                ),
+                        )
+                    })
                     .child(
                         div().flex_1().min_w_0().children(
                             self.tabs
                                 .get(self.selected)
-                                .map(|t| t.layout.render(self, false, c)),
+                                .map(|t| t.layout.render(self, false, w, c)),
                         ),
                     ),
             )
             .child(self.status_bar(c))
+            .child(self.toast.clone())
             .children(self.render_file_menu(w, c))
-            .when(self.dialog.is_some(), |d| {
+            .when_some(self.dialog.as_ref(), |d, dialog| {
                 d.child(
                     div()
                         .absolute()
                         .inset_0()
                         .occlude()
-                        .bg(rgba(0x060b1099))
-                        .child(self.render_dialog(c)),
+                        .bg(Rgba {
+                            a: 0.60 * entrance(dialog.opened, 140, w),
+                            ..rgb(0x060b10)
+                        })
+                        .child(self.render_dialog(w, c)),
                 )
             })
     }

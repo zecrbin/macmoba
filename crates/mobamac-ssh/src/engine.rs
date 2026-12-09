@@ -67,6 +67,7 @@ pub enum Event {
         entries: Vec<Entry>,
     },
     Metrics(Option<Metrics>),
+    FileOperationStarted(&'static str),
     Progress(u8),
     Done(String),
     Error(String),
@@ -424,9 +425,15 @@ async fn files_worker(
     let mut transfer = None;
     while let Some(cmd) = requests.recv().await {
         let listing = matches!(cmd, Command::List(_));
-        if let Command::List(path) = &cmd
-            && emit(&events, Event::Listing(path.clone())).await.is_err()
-        {
+        let started = match &cmd {
+            Command::List(path) => Event::Listing(path.clone()),
+            Command::Mkdir(_) => Event::FileOperationStarted("创建目录中…"),
+            Command::Delete { .. } => Event::FileOperationStarted("删除中…"),
+            Command::Upload { .. } => Event::FileOperationStarted("上传中…"),
+            Command::Download { .. } => Event::FileOperationStarted("下载中…"),
+            _ => continue,
+        };
+        if emit(&events, started).await.is_err() {
             return;
         }
         let result = match transfer.take() {

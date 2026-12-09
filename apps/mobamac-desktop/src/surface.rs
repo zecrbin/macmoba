@@ -10,11 +10,15 @@ const WIDTH: f32 = 8.5;
 pub const HEIGHT: f32 = 20.;
 const INSET: f32 = 6.;
 
-pub fn cell_at(area: Bounds<Pixels>, position: Point<Pixels>) -> (usize, usize, Side) {
+pub fn cell_at(
+    area: Bounds<Pixels>,
+    position: Point<Pixels>,
+    line_height: f32,
+) -> (usize, usize, Side) {
     let delta = position - area.origin;
     let x = (f32::from(delta.x) - INSET).max(0.);
     let col = (x / WIDTH) as usize;
-    let row = ((f32::from(delta.y) - INSET) / HEIGHT) as usize;
+    let row = ((f32::from(delta.y) - INSET) / line_height) as usize;
     let side = if x - col as f32 * WIDTH >= WIDTH / 2. {
         Side::Right
     } else {
@@ -23,14 +27,30 @@ pub fn cell_at(area: Bounds<Pixels>, position: Point<Pixels>) -> (usize, usize, 
     (col, row, side)
 }
 
+pub fn shifted(mut area: Bounds<Pixels>, delta: f32) -> Bounds<Pixels> {
+    area.origin.y += px(delta);
+    area
+}
+
+#[cfg(test)]
 pub fn cell_bounds(area: Bounds<Pixels>, col: usize, row: usize, count: usize) -> Bounds<Pixels> {
+    row_bounds(area, col, row as i32, count, HEIGHT)
+}
+
+pub fn row_bounds(
+    area: Bounds<Pixels>,
+    col: usize,
+    row: i32,
+    count: usize,
+    line_height: f32,
+) -> Bounds<Pixels> {
     Bounds::new(
         area.origin
             + point(
                 px(INSET + col as f32 * WIDTH),
-                px(INSET + row as f32 * HEIGHT),
+                px(INSET + row as f32 * line_height),
             ),
-        size(px(WIDTH * count as f32), px(HEIGHT)),
+        size(px(WIDTH * count as f32), px(line_height)),
     )
 }
 
@@ -109,7 +129,9 @@ impl CachedRow {
         let mut backgrounds = Vec::new();
         let mut col = 0;
         for group in cells.chunk_by(|a, b| a.bg == b.bg) {
-            backgrounds.push((col..col + group.len(), group[0].bg));
+            if group[0].bg != 0x14181f {
+                backgrounds.push((col..col + group.len(), group[0].bg));
+            }
             col += group.len();
         }
         // Shape adjacent ASCII cells together. Start a new span for wide or
@@ -191,28 +213,55 @@ impl Element for TerminalSurface {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let line_height = f32::from(window.line_height()).max(1.);
         let dims = (
             ((f32::from(bounds.size.width) - 2. * INSET) / WIDTH).max(2.) as u16,
-            ((f32::from(bounds.size.height) - 2. * INSET) / HEIGHT).max(1.) as u16,
+            ((f32::from(bounds.size.height) - 2. * INSET) / line_height).max(1.) as u16,
         );
-        self.0.update(cx, |pane, _| {
+        self.0.update(cx, |pane, cx| {
             pane.area = bounds;
+            if pane.line_height != line_height {
+                pane.shift = 0.;
+            }
+            pane.line_height = line_height;
             let mut terminal = pane.terminal.lock().unwrap();
             if dims != pane.dimensions {
                 pane.dimensions = dims;
                 terminal.resize(dims.0, dims.1);
                 pane.resize_transport(dims.0, dims.1);
-                pane.rows.retain(|row, _| *row < dims.1 as usize);
+                pane.frame.rows.clear();
+                pane.frame.rows.shrink_to_fit();
             }
-            let frame = terminal.frame();
+            pane.metrics = terminal.scroll_metrics();
+            let (offset, history) = pane.metrics;
+            if offset == 0 {
+                pane.shift = 0.;
+            }
+            if history == 0 {
+                pane.scrollbar.hide();
+            }
+            let count = terminal.update_frame(&mut pane.frame, true);
             drop(terminal);
-            pane.cursor = frame.cursor;
-            for (row, cells) in frame.rows {
+            let last_visible = dims.1 as usize - 1 + usize::from(pane.shift < 0.);
+            let cursor = pane.frame.cursor.filter(|(_, row)| *row <= last_visible);
+            if pane.cursor != cursor {
+                pane.cursor_activity(cx);
+            }
+            pane.cursor = cursor;
+            let first = if offset < history { -1 } else { 0 };
+            let last = dims.1 as i32 - i32::from(offset == 0);
+            if count > 0 {
+                pane.rows.retain(|row, _| {
+                    (pane.row_origin + first as i64..=pane.row_origin + last as i64).contains(row)
+                });
+            }
+            for (row, cells) in &pane.frame.rows[..count] {
                 let mut hasher = DefaultHasher::new();
                 cells.hash(&mut hasher);
                 let hash = hasher.finish();
-                if pane.rows.get(&row).is_none_or(|r| r.hash != hash) {
-                    pane.rows.insert(row, CachedRow::new(hash, &cells, window));
+                let key = pane.row_origin + i64::from(*row);
+                if pane.rows.get(&key).is_none_or(|r| r.hash != hash) {
+                    pane.rows.insert(key, CachedRow::new(hash, cells, window));
                 }
             }
         });
@@ -233,29 +282,52 @@ impl Element for TerminalSurface {
                 ElementInputHandler::new(bounds, cx.entity()),
                 cx,
             );
-            window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                window.paint_quad(fill(bounds, rgb(0x14181f)));
-                for (&row, line) in &pane.rows {
+            window.paint_quad(fill(bounds, rgb(0x14181f)));
+            let viewport = Bounds::new(
+                bounds.origin + point(px(INSET), px(INSET)),
+                size(
+                    px(WIDTH * pane.dimensions.0 as f32),
+                    px(pane.line_height * pane.dimensions.1 as f32),
+                ),
+            )
+            .intersect(&bounds);
+            window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
+                let bounds = shifted(bounds, pane.shift);
+                for (&key, line) in &pane.rows {
+                    let row = (key - pane.row_origin) as i32;
                     for (run, color) in &line.backgrounds {
                         window.paint_quad(fill(
-                            cell_bounds(bounds, run.start, row, run.len()),
+                            row_bounds(bounds, run.start, row, run.len(), pane.line_height),
                             rgb(*color),
                         ));
                     }
                     for (col, text) in &line.spans {
                         let _ = text.paint(
-                            cell_bounds(bounds, *col, row, 1).origin,
-                            px(HEIGHT),
+                            row_bounds(bounds, *col, row, 1, pane.line_height).origin,
+                            px(pane.line_height),
                             window,
                             cx,
                         );
                     }
                 }
-                if let Some((col, row)) = pane.cursor.filter(|_| pane.focus.is_focused(window)) {
-                    let mut rect = cell_bounds(bounds, col, row, 1);
-                    if pane.composition.text.is_empty() {
+                if let Some((col, row)) = pane.cursor {
+                    let mut rect = row_bounds(bounds, col, row as i32, 1, pane.line_height);
+                    if pane.composition.text.is_empty()
+                        || !window.is_window_active()
+                        || !pane.focus.is_focused(window)
+                    {
+                        let alpha = pane.cursor_alpha(window, cx);
+                        rect.origin.y += px(1.);
+                        rect.size.height -= px(2.);
                         rect.size.width = px(2.);
-                        window.paint_quad(fill(rect, rgb(0x74d8bb)));
+                        window.paint_quad(quad(
+                            rect,
+                            px(1.),
+                            hsla(0.45, 0.5, 0.75, alpha),
+                            px(0.),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        ));
                     } else {
                         let line = shape(
                             pane.composition.text.replace(['\r', '\n'], " "),
@@ -267,10 +339,40 @@ impl Element for TerminalSurface {
                         );
                         rect.size.width = line.width;
                         window.paint_quad(fill(rect, rgb(0x263f4a)));
-                        let _ = line.paint(rect.origin, px(HEIGHT), window, cx);
+                        let _ = line.paint(rect.origin, px(pane.line_height), window, cx);
                     }
                 }
             });
+            if window.is_window_active() && pane.focus.is_focused(window) {
+                let (offset, history) = pane.metrics;
+                pane.scrollbar.paint(
+                    bounds,
+                    pane.dimensions.1 as usize,
+                    offset as f32 + pane.shift / pane.line_height,
+                    history,
+                    window,
+                );
+            }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WIDTH, cell_at, row_bounds, shifted};
+    use gpui::{Bounds, point, px, size};
+    use mobamac_term::Side;
+
+    #[test]
+    fn point_maps_to_the_same_shifted_cell_as_the_painter() {
+        let area = Bounds::new(point(px(11.), px(23.)), size(px(200.), px(98.)));
+        let area = shifted(area, -7.);
+        for row in 0..4 {
+            let rect = row_bounds(area, 2, row, 1, 18.);
+            let left = rect.origin + point(px(0.1), px(0.1));
+            let right = rect.origin + point(px(WIDTH - 0.1), px(17.9));
+            assert_eq!(cell_at(area, left, 18.), (2, row as usize, Side::Left));
+            assert_eq!(cell_at(area, right, 18.), (2, row as usize, Side::Right));
+        }
     }
 }

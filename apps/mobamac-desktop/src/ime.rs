@@ -1,4 +1,7 @@
-use crate::{pane::Pane, surface::cell_bounds};
+use crate::{
+    pane::Pane,
+    surface::{row_bounds, shifted},
+};
 use gpui::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window};
 use mobamac_term::InputEvent;
 use std::ops::Range;
@@ -89,6 +92,7 @@ impl EntityInputHandler for Pane {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cursor_activity(cx);
         let start = self.composition.replace(range, text);
         let n = text.encode_utf16().count();
         let (_, range) = ranges(text, selected.unwrap_or(n..n));
@@ -102,8 +106,15 @@ impl EntityInputHandler for Pane {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        self.cursor
-            .map(|(col, row)| cell_bounds(element, col, row, 1))
+        self.cursor.map(|(col, row)| {
+            row_bounds(
+                shifted(element, self.shift),
+                col,
+                row as i32,
+                1,
+                self.line_height,
+            )
+        })
     }
     fn character_index_for_point(
         &mut self,

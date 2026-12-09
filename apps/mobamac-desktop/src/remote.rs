@@ -78,6 +78,7 @@ pub struct Remote {
     pub(super) metrics: Option<[MetricLabel; 3]>,
     pub follow: bool,
     pub loading: bool,
+    file_operation: bool,
     pub files_error: Option<String>,
     pub requested_path: String,
     pub progress: Option<u8>,
@@ -87,6 +88,14 @@ pub struct Remote {
     pub status: String,
 }
 impl Remote {
+    pub fn connecting(&self) -> bool {
+        !self.connected && !self.disconnected
+    }
+
+    pub fn files_busy(&self) -> bool {
+        self.connected && (self.loading || self.file_operation)
+    }
+
     pub fn set_follow(&mut self, enabled: bool) {
         self.follow = enabled;
         self.session.send(Command::Follow(enabled));
@@ -254,7 +263,8 @@ impl Workspace {
                 entries: vec![],
                 metrics: None,
                 follow: true,
-                loading: true,
+                loading: false,
+                file_operation: false,
                 files_error: None,
                 requested_path: ".".into(),
                 progress: None,
@@ -267,7 +277,7 @@ impl Workspace {
             w,
             c,
         );
-        c.spawn_in(w, async move |weak, c| {
+        let task = c.spawn_in(w, async move |weak, c| {
             while let Ok(e) = events.recv().await {
                 let alive = c
                     .update(|w, c| {
@@ -285,14 +295,21 @@ impl Workspace {
                     break;
                 }
             }
-        })
-        .detach();
+        });
+        self.slots.get_mut(&id).unwrap().remote_events = Some(task);
     }
     pub fn remote(&self, id: EntityId) -> Option<&Remote> {
         self.slots.get(&id)?.remote.as_ref()
     }
     fn remote_event(&mut self, id: EntityId, e: Event, w: &mut Window, c: &mut Context<Self>) {
         let focused = self.active() == Some(id);
+        let toast = match &e {
+            Event::Connected => Some("已连接".to_string()),
+            Event::Disconnected(reason) | Event::Done(reason) | Event::Error(reason) => {
+                Some(reason.clone())
+            }
+            _ => None,
+        };
         let slot = self.slots.get_mut(&id).unwrap();
         let r = slot.remote.as_mut().unwrap();
         match e {
@@ -324,12 +341,15 @@ impl Workspace {
                 r.files_error = Some(reason);
             }
             Event::Disconnected(reason) => {
+                slot.pane.update(c, |pane, c| pane.close_transport(c));
                 r.loading = false;
+                r.file_operation = false;
                 r.progress = None;
                 r.files_error = Some(reason.clone());
                 r.connected = false;
                 r.status = reason;
                 r.disconnected = true;
+                r.entries = Vec::new();
                 r.metrics = None;
             }
             Event::Trust {
@@ -370,19 +390,28 @@ impl Workspace {
                 }
                 r.metrics = labels;
             }
+            Event::FileOperationStarted(label) => {
+                r.file_operation = true;
+                r.status = label.into();
+            }
             Event::Progress(percent) => {
                 r.progress = Some(percent);
                 r.status = format!("传输 {percent}%");
             }
             Event::Done(message) => {
+                r.file_operation = false;
                 r.progress = None;
                 r.status = message;
                 r.session.send(Command::List(r.path.clone()));
             }
             Event::Error(message) => {
+                r.file_operation = false;
                 r.progress = None;
                 r.status = message;
             }
+        }
+        if let Some(message) = toast.filter(|_| focused) {
+            self.toast.update(c, |toast, c| toast.show(message, c));
         }
         c.notify()
     }
@@ -490,6 +519,7 @@ mod tests {
                 metrics: None,
                 follow: false,
                 loading: false,
+                file_operation: false,
                 files_error: None,
                 requested_path: "/work".into(),
                 progress: None,

@@ -13,6 +13,13 @@ pub enum Layout {
 }
 
 impl Layout {
+    pub fn any_pane(&self, matches: &impl Fn(EntityId) -> bool) -> bool {
+        match self {
+            Self::Leaf(id) => matches(*id),
+            Self::Split { left, right, .. } => left.any_pane(matches) || right.any_pane(matches),
+        }
+    }
+
     pub fn first(&self) -> EntityId {
         match self {
             Self::Leaf(id) => *id,
@@ -54,6 +61,7 @@ impl Layout {
         &self,
         workspace: &Workspace,
         heads: bool,
+        w: &Window,
         cx: &Context<Workspace>,
     ) -> AnyElement {
         match self {
@@ -64,8 +72,8 @@ impl Layout {
                 right,
             } => ResizablePanelGroup::new(("split", id.as_u64()))
                 .axis(*axis)
-                .child(resizable_panel().child(left.render(workspace, true, cx)))
-                .child(resizable_panel().child(right.render(workspace, true, cx)))
+                .child(resizable_panel().child(left.render(workspace, true, w, cx)))
+                .child(resizable_panel().child(right.render(workspace, true, w, cx)))
                 .into_any_element(),
             Self::Leaf(id) => {
                 let id = *id;
@@ -78,15 +86,12 @@ impl Layout {
                     .min_h_0()
                     .overflow_hidden()
                     .when(heads, |d| {
+                        let highlight = slot.highlight.value(w);
                         d.child(
                             row()
                                 .h(px(24.))
                                 .px_2()
-                                .bg(rgb(if workspace.active() == Some(id) {
-                                    0x344851
-                                } else {
-                                    0x232c34
-                                }))
+                                .bg(tint(0x232c34, 0x344851, highlight))
                                 .child(div().flex_1().child(slot.host.clone()))
                                 .child(button("×", cx, move |v, w, c| v.close_pane(id, w, c))),
                         )

@@ -1,4 +1,5 @@
 use crate::{
+    cursor::{CursorMotion, Sample},
     ime::Composition,
     surface::{CachedRow, TerminalSurface, cell_at},
 };
@@ -11,16 +12,30 @@ use std::{
     thread,
 };
 
+pub(super) struct Copied;
+impl EventEmitter<Copied> for Pane {}
+
 pub struct Pane {
+    local_tasks: Vec<Task<()>>,
     pub focus: FocusHandle,
     write: Box<dyn Fn(Vec<u8>)>,
     resize: Box<dyn Fn(u16, u16)>,
     pub area: Bounds<Pixels>,
-    wheel_remainder: f32,
+    pub shift: f32,
+    pub line_height: f32,
+    pub scrollbar: crate::viewport::Scrollbar,
+    pub frame: mobamac_term::Frame<i32>,
+    pub metrics: (usize, usize),
     pub terminal: Arc<Mutex<Terminal>>,
     pub dimensions: (u16, u16),
-    pub rows: BTreeMap<usize, CachedRow>,
+    // Move the cache origin with manual scrolls so overlapping rows keep their shaped glyphs.
+    pub row_origin: i64,
+    pub rows: BTreeMap<i64, CachedRow>,
     pub cursor: Option<(usize, usize)>,
+    transport_closed: bool,
+    cursor_motion: CursorMotion,
+    cursor_wake: Option<Task<()>>,
+    cursor_subscriptions: Option<[Subscription; 3]>,
     pub composition: Composition,
     pub status: Option<String>,
 }
@@ -76,7 +91,7 @@ impl Pane {
                 Ok(())
             })?;
         Ok(cx.new(|cx| {
-            cx.spawn(async move |entity, cx| {
+            let errors_task = cx.spawn(async move |entity, cx| {
                 while let Ok(message) = problems.recv().await {
                     if entity
                         .update(cx, |view: &mut Self, cx| {
@@ -88,9 +103,8 @@ impl Pane {
                         break;
                     }
                 }
-            })
-            .detach();
-            cx.spawn(async move |entity, cx| {
+            });
+            let output_task = cx.spawn(async move |entity, cx| {
                 while updates.recv().await.is_ok() {
                     if entity
                         .update(cx, |view: &mut Self, cx| {
@@ -112,11 +126,10 @@ impl Pane {
                 };
                 let _ = entity.update(cx, |view, cx| {
                     view.status = Some(message);
-                    cx.notify();
+                    view.close_transport(cx);
                 });
-            })
-            .detach();
-            Self::new(
+            });
+            let mut pane = Self::new(
                 terminal,
                 move |data| {
                     let _ = commands.send(LocalCommand::Write(data));
@@ -125,7 +138,9 @@ impl Pane {
                     let _ = resizes.send(LocalCommand::Resize(cols, rows));
                 },
                 cx,
-            )
+            );
+            pane.local_tasks = vec![errors_task, output_task];
+            pane
         }))
     }
 
@@ -136,15 +151,25 @@ impl Pane {
         cx: &Context<Self>,
     ) -> Self {
         Self {
+            local_tasks: Vec::new(),
             focus: cx.focus_handle(),
             terminal,
             write: Box::new(write),
             resize: Box::new(resize),
             area: Bounds::default(),
-            wheel_remainder: 0.,
+            shift: 0.,
+            line_height: crate::surface::HEIGHT,
+            scrollbar: Default::default(),
+            frame: Default::default(),
+            metrics: (0, 0),
             dimensions: (80, 24),
+            row_origin: 0,
             rows: BTreeMap::new(),
             cursor: None,
+            transport_closed: false,
+            cursor_motion: CursorMotion::default(),
+            cursor_wake: None,
+            cursor_subscriptions: None,
             composition: Composition::default(),
             status: None,
         }
@@ -179,20 +204,91 @@ impl Pane {
         cwd
     }
 
+    fn cell_at(&self, position: Point<Pixels>) -> (usize, usize, mobamac_term::Side) {
+        let area = crate::surface::shifted(self.area, self.shift);
+        let (col, row, side) = cell_at(area, position, self.line_height);
+        let last = self.dimensions.1 as usize - 1 + usize::from(self.shift < 0.);
+        (col, row.min(last), side)
+    }
+
+    fn show_scrollbar(&mut self, hovered: bool, w: &Window, cx: &mut Context<Self>) {
+        if self.transport_closed || !w.is_window_active() || !self.focus.is_focused(w) {
+            return;
+        }
+        self.scrollbar.reveal(std::time::Instant::now(), hovered);
+        self.scrollbar.wake = (!hovered).then(|| {
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(crate::viewport::HOLD).await;
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            })
+        });
+        cx.notify();
+    }
+
     pub fn resize_transport(&self, cols: u16, rows: u16) {
         (self.resize)(cols, rows);
     }
 
     pub fn send(&mut self, event: InputEvent, cx: &mut Context<Self>) {
+        self.cursor_activity(cx);
         let mut terminal = self.terminal.lock().unwrap();
         terminal.bottom();
+        self.shift = 0.;
         (self.write)(terminal.encode(&event));
         cx.notify();
     }
 
-    fn copy(&self, cx: &mut App) -> bool {
+    pub fn cursor_activity(&mut self, cx: &Context<Self>) {
+        self.cursor_motion.activity(cx.background_executor().now());
+        self.cursor_wake = None;
+    }
+
+    pub fn close_transport(&mut self, cx: &mut Context<Self>) {
+        self.transport_closed = true;
+        // Dropping both command senders also lets the local PTY owner exit.
+        self.write = Box::new(|_| {});
+        self.resize = Box::new(|_, _| {});
+        self.cursor_motion
+            .focus(false, cx.background_executor().now());
+        self.cursor_wake = None;
+        self.scrollbar.hide();
+        cx.notify();
+    }
+
+    fn sync_cursor_focus(&mut self, window: &Window, cx: &Context<Self>) {
+        let active =
+            !self.transport_closed && window.is_window_active() && self.focus.is_focused(window);
+        self.cursor_motion
+            .focus(active, cx.background_executor().now());
+        if !active {
+            self.cursor_wake = None;
+            self.scrollbar.hide();
+        }
+    }
+
+    pub fn cursor_alpha(&mut self, window: &Window, cx: &mut Context<Self>) -> f32 {
+        let sample = self.cursor_motion.sample(cx.background_executor().now());
+        match sample {
+            Sample::Hold(delay) if self.cursor_wake.is_none() => {
+                let timer = cx.background_executor().timer(delay);
+                self.cursor_wake = Some(cx.spawn(async move |pane, cx| {
+                    timer.await;
+                    let _ = pane.update(cx, |pane, cx| {
+                        pane.cursor_wake = None;
+                        cx.notify();
+                    });
+                }));
+            }
+            Sample::Breathe(_) => window.request_animation_frame(),
+            _ => {}
+        }
+        sample.alpha()
+    }
+
+    fn copy(&self, cx: &mut Context<Self>) -> bool {
         if let Some(text) = self.terminal.lock().unwrap().selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.emit(Copied);
             true
         } else {
             false
@@ -245,7 +341,19 @@ impl Pane {
 }
 
 impl Render for Pane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.cursor_subscriptions.is_none() {
+            let changed = |pane: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+                pane.sync_cursor_focus(w, cx);
+                cx.notify();
+            };
+            self.cursor_subscriptions = Some([
+                cx.on_focus(&self.focus, window, changed),
+                cx.on_blur(&self.focus, window, changed),
+                cx.observe_window_activation(window, changed),
+            ]);
+        }
+        self.sync_cursor_focus(window, cx);
         div()
             .flex()
             .flex_col()
@@ -265,7 +373,7 @@ impl Render for Pane {
                 MouseButton::Left,
                 cx.listener(|view, event: &MouseDownEvent, w, cx| {
                     w.focus(&view.focus);
-                    let (col, row, side) = cell_at(view.area, event.position);
+                    let (col, row, side) = view.cell_at(event.position);
                     view.terminal.lock().unwrap().start_selection(
                         col,
                         row,
@@ -275,9 +383,20 @@ impl Render for Pane {
                     cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+            .id("terminal-pane")
+            .on_hover(cx.listener(|view, inside: &bool, w, cx| {
+                if !inside && view.scrollbar.hovered {
+                    view.show_scrollbar(false, w, cx);
+                }
+            }))
+            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, w, cx| {
+                let near_edge =
+                    view.metrics.1 > 0 && event.position.x >= view.area.right() - px(12.);
+                if near_edge != view.scrollbar.hovered {
+                    view.show_scrollbar(near_edge, w, cx);
+                }
                 if event.pressed_button == Some(MouseButton::Left) {
-                    let (col, row, side) = cell_at(view.area, event.position);
+                    let (col, row, side) = view.cell_at(event.position);
                     view.terminal
                         .lock()
                         .unwrap()
@@ -296,16 +415,23 @@ impl Render for Pane {
                     }
                 }),
             )
-            .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, _, cx| {
-                view.wheel_remainder +=
-                    f32::from(event.delta.pixel_delta(px(crate::surface::HEIGHT)).y)
-                        / crate::surface::HEIGHT;
-                let lines = view.wheel_remainder.trunc() as i32;
-                if lines != 0 {
-                    view.wheel_remainder -= lines as f32;
-                    view.terminal.lock().unwrap().scroll(lines);
-                    cx.notify();
+            .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, w, cx| {
+                let height = view.line_height;
+                let delta = f32::from(event.delta.pixel_delta(px(height)).y);
+                let mut terminal = view.terminal.lock().unwrap();
+                let (offset, history) = terminal.scroll_metrics();
+                let (anchor, shift) =
+                    crate::viewport::scroll_pixels(offset, history, view.shift, delta, height);
+                if anchor != offset {
+                    terminal.scroll(anchor as i32 - offset as i32);
+                    view.row_origin += offset as i64 - anchor as i64;
                 }
+                drop(terminal);
+                view.shift = shift;
+                if history > 0 && delta != 0. {
+                    view.show_scrollbar(view.scrollbar.hovered, w, cx);
+                }
+                cx.notify();
             }))
             .on_key_down(cx.listener(Self::key))
             .when_some(self.status.clone(), |d, s| {

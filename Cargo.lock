@@ -4150,14 +4150,14 @@ dependencies = [
 
 [[package]]
 name = "mobamac-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "mobamac-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -4172,7 +4172,7 @@ dependencies = [
 
 [[package]]
 name = "mobamac-ssh"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -4188,7 +4188,7 @@ dependencies = [
 
 [[package]]
 name = "mobamac-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4203,7 +4203,7 @@ dependencies = [
 
 [[package]]
 name = "mobamac-term"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
  "anyhow",

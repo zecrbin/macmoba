@@ -27,4 +27,4 @@ cargo test --workspace
 ./scripts/package-dmg.sh
 ```
 
-打开 `dist/MobaMac-0.1.0-arm64.dmg`，将 MobaMac 拖入「应用程序」。
+打开 `dist/MobaMac-0.1.1-arm64.dmg`，将 MobaMac 拖入「应用程序」。

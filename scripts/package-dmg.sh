@@ -17,6 +17,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 cd "$repo"
+version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' "$repo/Cargo.toml")"
+if [[ -z "$version" ]]; then
+    echo "Failed to read workspace version from Cargo.toml." >&2
+    exit 1
+fi
 cargo build --release --locked -p mobamac-desktop
 target_dir="$(cargo metadata --format-version 1 --no-deps --locked |
     /usr/bin/plutil -extract target_directory raw -o - -)"
@@ -33,7 +38,7 @@ mkdir -p "$contents/MacOS" "$contents/Resources"
 install -m 755 "$binary" "$contents/MacOS/mobamac-desktop"
 ln -s /Applications "$stage/Applications"
 
-cat > "$contents/Info.plist" <<'PLIST'
+cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -43,8 +48,8 @@ cat > "$contents/Info.plist" <<'PLIST'
     <key>CFBundleIdentifier</key><string>com.mobamac.desktop</string>
     <key>CFBundleExecutable</key><string>mobamac-desktop</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>${version}</string>
+    <key>CFBundleVersion</key><string>2</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict>
@@ -121,7 +126,7 @@ fi
 /usr/bin/codesign --force --deep --sign - "$app"
 /usr/bin/codesign --verify --deep --strict "$app"
 
-name="MobaMac-0.1.0-arm64.dmg"
+name="MobaMac-${version}-arm64.dmg"
 /usr/bin/hdiutil create -volname "MobaMac" -srcfolder "$stage" -ov -format UDZO "$work/$name"
 /usr/bin/hdiutil verify "$work/$name"
 mkdir -p "$repo/dist"

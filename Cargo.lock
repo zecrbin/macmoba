@@ -4210,6 +4210,7 @@ dependencies = [
  "memchr",
  "mobamac-core",
  "portable-pty",
+ "tempfile",
 ]
 
 [[package]]

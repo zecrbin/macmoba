@@ -13,6 +13,7 @@ MobaMac 是面向 Apple Silicon 的 macOS 终端和 SSH 客户端。
 | ⌘T / ⌘W | 新建标签 / 关闭当前窗格 |
 | ⌘D / ⌘⇧D | 向右 / 向下分屏 |
 | ⌘1–⌘9 | 切换到对应标签 |
+| ⌘R | 重连当前聚焦的 SSH 窗格（仅限断线或连接失败时） |
 | ⌘O | 搜索并连接已保存的 SSH 会话 |
 | ⌘C / ⌘V / ⌘K | 复制 / 粘贴 / 清屏（终端内） |
 | ⌘Q | 退出 |
@@ -27,4 +28,4 @@ cargo test --workspace
 ./scripts/package-dmg.sh
 ```
 
-打开 `dist/MobaMac-0.1.1-arm64.dmg`，将 MobaMac 拖入「应用程序」。
+打开 `dist/MobaMac-0.1.2-arm64.dmg`，将 MobaMac 拖入「应用程序」。

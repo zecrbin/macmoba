@@ -7,6 +7,8 @@ mod pane;
 mod remote;
 mod sidebar;
 mod surface;
+mod tab_strip;
+mod titlebar;
 mod toast;
 mod viewport;
 
@@ -27,6 +29,7 @@ actions!(
         SendTab,
         SendBackTab,
         NewTab,
+        Reconnect,
         ClosePane,
         SplitRight,
         SplitDown,
@@ -45,6 +48,8 @@ actions!(
     ]
 );
 struct Tab {
+    track: tab_strip::TabTrack,
+    id: EntityId,
     opened: Instant,
     highlight: Transition,
     layout: Layout,
@@ -60,6 +65,8 @@ struct Slot {
     remote_events: Option<Task<()>>,
 }
 struct Workspace {
+    tab_press: Option<tab_strip::Press>,
+    _tab_activation: Subscription,
     tabs: Vec<Tab>,
     selected: usize,
     slots: HashMap<EntityId, Slot>,
@@ -109,6 +116,12 @@ impl Workspace {
         let workspace = cx.entity();
         let sidebar_view = cx.new(|c| sidebar::Sidebar::new(workspace, c));
         let mut v = Self {
+            tab_press: None,
+            _tab_activation: cx.observe_window_activation(window, |v, w, c| {
+                if !w.is_window_active() && v.tab_press.take().is_some() {
+                    c.notify();
+                }
+            }),
             tabs: vec![],
             selected: 0,
             slots: HashMap::new(),
@@ -238,7 +251,10 @@ impl Workspace {
             );
             tab.focused = id;
         } else {
+            self.tab_press = None;
             self.tabs.push(Tab {
+                track: Default::default(),
+                id,
                 opened: Instant::now(),
                 highlight: Transition::settled(false),
                 layout: Layout::Leaf(id),
@@ -258,10 +274,17 @@ impl Workspace {
         }
     }
 
+    fn reconnect_target(&self) -> Option<(EntityId, &remote::Remote)> {
+        if self.dialog.is_some() || self.file_menu.is_some() {
+            return None;
+        }
+        let id = self.active()?;
+        let remote = self.remote(id)?;
+        (remote.disconnected && !remote.connected).then_some((id, remote))
+    }
+
     fn reconnect(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        if let Some(id) = self.active()
-            && let Some(remote) = self.remote(id)
-        {
+        if let Some((id, remote)) = self.reconnect_target() {
             self.connect(remote.profile.clone(), Some(Axis::Horizontal), w, c);
             self.close_pane(id, w, c);
         }
@@ -298,8 +321,8 @@ impl Workspace {
                     });
                 }
             }))
-            .child(if self.active().and_then(|id| self.remote(id)).is_some() {
-                button("重连", c, |v, w, c| v.reconnect(w, c)).into_any_element()
+            .child(if self.reconnect_target().is_some() {
+                button("重连 ⌘R", c, |v, w, c| v.reconnect(w, c)).into_any_element()
             } else {
                 div()
                     .px_2()
@@ -347,12 +370,14 @@ impl Workspace {
                 tab.focused = tab.layout.first()
             }
         } else {
+            self.tab_press = None;
             self.tabs.remove(self.selected);
         }
         self.slots.remove(&id);
         self.after_close(w, c)
     }
     fn close_tab(&mut self, index: usize, w: &mut Window, c: &mut Context<Self>) {
+        self.tab_press = None;
         let tab = self.tabs.remove(index);
         fn release(node: Layout, slots: &mut HashMap<EntityId, Slot>) {
             match node {
@@ -390,6 +415,14 @@ impl Render for Workspace {
             .bg(rgb(0x14181f))
             .text_color(rgb(0xe0e7ec));
         base = base.on_action(c.listener(|v, _: &CancelDialog, w, c| v.dismiss(w, c)));
+        base = base
+            .on_action(c.listener(|v, _: &Reconnect, w, c| v.reconnect(w, c)))
+            .capture_key_down(c.listener(|v, event: &KeyDownEvent, _, c| {
+                if event.keystroke.key == "escape" && v.cancel_tab_press() {
+                    c.stop_propagation();
+                    c.notify();
+                }
+            }));
         macro_rules! action {
             ($a:ty,$f:expr) => {
                 base = base.on_action(c.listener(|v, _: &$a, w, c| {
@@ -422,18 +455,6 @@ impl Render for Workspace {
         );
         macro_rules! jump {($($a:ty=>$n:expr),*)=>{$(action!($a,|v:&mut Self,w,c|v.select($n,w,c));)*}}
         jump!(First=>0,Second=>1,Third=>2,Fourth=>3,Fifth=>4,Sixth=>5,Seventh=>6,Eighth=>7,Ninth=>8);
-        let mut bar = row()
-            .id("tabs")
-            .overflow_x_scroll()
-            .pl(px(84.))
-            .h(px(36.))
-            .flex_shrink_0()
-            .bg(rgb(0x1b2028))
-            .window_control_area(WindowControlArea::Drag)
-            .child(button("◧", c, |v, _, _| {
-                v.sidebar_visible = !v.sidebar_visible;
-                v.sidebar_slide.set(v.sidebar_visible);
-            }));
         let focused = self.active();
         for (id, slot) in &mut self.slots {
             slot.highlight.set(Some(*id) == focused);
@@ -442,43 +463,7 @@ impl Render for Workspace {
             t.highlight.set(i == self.selected);
         }
         let sidebar = self.sidebar_slide.value(w);
-        for (i, t) in self.tabs.iter().enumerate() {
-            let highlight = t.highlight.value(w);
-            let entry = entrance(t.opened, 160, w);
-            bar = bar.child(
-                row()
-                    .id(("tab", i))
-                    .px_2()
-                    .h(px(31.))
-                    .rounded_t_md()
-                    .border_t_2()
-                    .border_color(tint(0x232a34, 0x3b82f6, highlight))
-                    .bg(tint(0x222832, 0x2a3240, highlight))
-                    .relative()
-                    .top(px(3. * (1. - entry)))
-                    .opacity(entry)
-                    .cursor_pointer()
-                    .when_else(
-                        t.layout.any_pane(&|id| {
-                            self.remote(id).is_some_and(remote::Remote::connecting)
-                        }),
-                        |tab| tab.child(chrome::SpinnerIcon::new("tab-spinner")),
-                        |tab| {
-                            tab.child(div().size(px(6.)).rounded_full().bg(rgb(
-                                if self.remote(t.focused).is_some_and(|r| r.disconnected) {
-                                    0xee796e
-                                } else {
-                                    0x78bc96
-                                },
-                            )))
-                        },
-                    )
-                    .child(self.slots[&t.focused].host.clone())
-                    .child(button("×", c, move |v, w, c| v.close_tab(i, w, c)))
-                    .on_click(c.listener(move |v, _, w, c| v.select(i, w, c))),
-            );
-        }
-        base.child(bar.child(button("+", c, |v, w, c| v.local(None, w, c))))
+        base.child(self.tab_bar(w, c, titlebar::handle))
             .child(self.toolbar(c))
             .child(
                 div()
@@ -535,6 +520,7 @@ fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", SendTab, Some("MobaTerminal")),
         KeyBinding::new("shift-tab", SendBackTab, Some("MobaTerminal")),
+        KeyBinding::new("cmd-r", Reconnect, None),
         KeyBinding::new("cmd-t", NewTab, None),
         KeyBinding::new("cmd-w", ClosePane, None),
         KeyBinding::new("cmd-d", SplitRight, None),
@@ -553,6 +539,24 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-9", Ninth, None),
     ]);
 }
+fn window_options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        // AppKit must let GPUI hit-test the transparent title bar before a drag.
+        is_movable: !cfg!(target_os = "macos"),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1200.), px(760.)),
+            cx,
+        ))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("MobaMac".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.), px(14.))),
+        }),
+        ..Default::default()
+    }
+}
+
 fn main() {
     let store = Store::open_default().ok();
     Application::new().run(move |cx| {
@@ -566,19 +570,7 @@ fn main() {
             }
         })
         .detach();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1200.), px(760.)),
-                cx,
-            ))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("MobaMac".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(14.), px(14.))),
-            }),
-            ..Default::default()
-        };
+        let options = window_options(cx);
         cx.open_window(options, move |w, c| {
             let view = c.new(|c| Workspace::new(store, w, c));
             c.new(|c| Root::new(view, w, c))

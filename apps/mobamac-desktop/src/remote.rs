@@ -535,6 +535,63 @@ mod tests {
         workspace
     }
 
+    #[gpui::test]
+    fn reconnect_shortcut_only_replaces_a_disconnected_focused_session(cx: &mut TestAppContext) {
+        cx.update(|c| {
+            gpui_component::init(c);
+            crate::bind_keys(c);
+        });
+        let mut workspace = None;
+        let (_, cx) = cx.add_window_view(|w, c| {
+            let view = c.new(|c| files_workspace(w, c, Rc::default()));
+            workspace = Some(view.clone());
+            crate::Root::new(view, w, c)
+        });
+        let workspace = workspace.unwrap();
+        let active =
+            |cx: &mut VisualTestContext| cx.update(|_, c| workspace.read(c).active().unwrap());
+        let ssh = active(cx);
+        cx.simulate_keystrokes("cmd-r");
+        assert_eq!(active(cx), ssh);
+        cx.update(|_, c| {
+            workspace.update(c, |v, _| {
+                v.slots
+                    .get_mut(&ssh)
+                    .unwrap()
+                    .remote
+                    .as_mut()
+                    .unwrap()
+                    .connected = false;
+            })
+        });
+        cx.simulate_keystrokes("cmd-r");
+        assert_eq!(active(cx), ssh);
+        cx.update(|w, c| {
+            workspace.update(c, |v, c| {
+                v.remote_event(ssh, engine::Event::Disconnected("连接失败".into()), w, c);
+            })
+        });
+        cx.simulate_keystrokes("cmd-o cmd-r");
+        cx.update(|_, c| assert!(workspace.read(c).dialog.is_some()));
+        assert_eq!(active(cx), ssh);
+        cx.simulate_keystrokes("escape cmd-1");
+        let local = active(cx);
+        assert_ne!(local, ssh);
+        cx.simulate_keystrokes("cmd-r");
+        assert_eq!(active(cx), local);
+        cx.simulate_keystrokes("cmd-2 cmd-r");
+        cx.update(|w, c| {
+            let v = workspace.read(c);
+            let id = v.active().unwrap();
+            assert_ne!(id, ssh);
+            assert_eq!(v.tabs.len(), 2);
+            assert_eq!(v.slots.len(), 2);
+            assert!(!v.slots.contains_key(&ssh));
+            assert_eq!(v.remote(id).unwrap().profile.host, "test-host");
+            assert!(v.slots[&id].pane.read(c).focus.is_focused(w));
+        });
+    }
+
     fn right_click(cx: &mut VisualTestContext, row: &'static str) -> Point<Pixels> {
         let bounds = cx.debug_bounds(row).expect("可见的 Files 行");
         let position = point(bounds.right() - px(4.), bounds.center().y);
